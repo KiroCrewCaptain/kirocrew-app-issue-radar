@@ -61,7 +61,9 @@ class FakeCtx:
         self._data_dir = data_dir
         self.sdk_level = APP_SDK_LEVEL if sdk_level is None else sdk_level
         self.scrub = seams.pop("scrub", ScrubSDK())
-        self.audit = seams.pop("audit", AuditSDK(APP_NAME))
+        # ``build_app_context`` names the app itself, which is what lets
+        # ``record_or_raise`` write the fail-closed row the glab/az spawns need.
+        self.audit = seams.pop("audit", AuditSDK(APP_NAME, named_by_gateway=True))
         self.http_app = seams.pop("http_app", None)
         self.health = seams.pop("health", FakeHealth())
         self.logger = seams.pop("logger", None)
