@@ -26,11 +26,12 @@ from __future__ import annotations
 
 import ast
 import asyncio
-import tempfile
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
+
+import pytest
 
 import kiro_crew
 from backend import _host
@@ -44,6 +45,17 @@ TRIAGE = "claude-haiku-4.5"
 
 #: The slot the stand-in seam answers for each key: the newest one made under it.
 _SLOTS: dict[str, Any] = {}
+
+
+class _TmpPathCase:
+    @pytest.fixture(autouse=True)
+    def _per_test_dirs(self, tmp_path):
+        """Hand ``setUp`` pytest's per-test directory for the radar store root.
+
+        Background writers (the crew-log writer, the store's ``mkdir`` on read) can
+        re-create a self-removed directory after cleanup; pytest owns ``tmp_path``.
+        """
+        self._tmp_path = tmp_path
 
 
 class _Slot:
@@ -601,6 +613,7 @@ class TestAPersonsPickWins(_Isolated):
 PICK_GEN_WRITERS: dict[tuple[str, str], tuple[str, int]] = {
     # The model route's transaction; the in-turn /model <id> on KAS shares it.
     ("dashboard/chat_api/slot_model.py", "switch_slot_model"): ("pick", 3),
+    # Switch All Sessions: the model-changing commit and the effort-only commit.
     ("dashboard/chat_api/slot_model.py", "api_chat_slots_model"): ("pick", 2),
     # Settings' "follow the default" press: a person's choice for their own chats.
     # A crew's slot is app-owned, so the press never counts or clears it.
@@ -786,13 +799,12 @@ class TestStoreField(unittest.TestCase):
         self.assertEqual(cs._validated_crew_patch({"model_held": False}), {"model_held": False})
 
 
-class TestStoredHold(unittest.TestCase):
+class TestStoredHold(_TmpPathCase, unittest.TestCase):
     """The hold on the crew record: set compare-and-set, released by a model edit."""
 
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = self._tmp_path / "radar-root"
+        self.root.mkdir()
         self.crew = cs.create_crew(
             "o", "r", {"name": "Leo", "model": WORK, "triage_model": TRIAGE}, self.root
         )

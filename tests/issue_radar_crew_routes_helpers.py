@@ -13,11 +13,9 @@ completion off the test's event loop) and ``_tick``.
 
 import json
 import os
-import tempfile
 import time
 import unittest
 import warnings
-from pathlib import Path
 from unittest import mock
 from unittest.mock import AsyncMock
 
@@ -108,14 +106,22 @@ class _CrewRouteCase(unittest.IsolatedAsyncioTestCase):
     """Base: a temp data root, an enabled app, a connected repo, an isolated crew log,
     and the dashboard state every request carries, whose slots the crews run on."""
 
+    @pytest.fixture(autouse=True)
+    def _per_test_dirs(self, tmp_path):
+        """Hand ``setUp`` pytest's per-test directory for the radar store root.
+
+        Background writers (the crew-log writer, the store's ``mkdir`` on read) can
+        re-create a self-removed directory after cleanup; pytest owns ``tmp_path``.
+        """
+        self._tmp_path = tmp_path
+
     def setUp(self) -> None:
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
-        home = tempfile.TemporaryDirectory()
-        self.addCleanup(home.cleanup)
-        dash = tempfile.TemporaryDirectory()
-        self.addCleanup(dash.cleanup)
+        self.root = self._tmp_path / "radar-root"
+        self.root.mkdir()
+        home = self._tmp_path / "crew-home"
+        home.mkdir()
+        dash = self._tmp_path / "dashboard"
+        dash.mkdir()
         # _scope is the single place that decides which data root a request's store
         # calls land in, so this one patch keeps every request's store writes in self.root.
         for patcher in (
@@ -134,7 +140,7 @@ class _CrewRouteCase(unittest.IsolatedAsyncioTestCase):
                 ],
             ),
             mock.patch.dict(
-                os.environ, {"KIROCREW_HOME": home.name, crew_log_emit.CREW_LOG_ENV: "1"}
+                os.environ, {"KIROCREW_HOME": str(home), crew_log_emit.CREW_LOG_ENV: "1"}
             ),
         ):
             patcher.start()
@@ -142,7 +148,7 @@ class _CrewRouteCase(unittest.IsolatedAsyncioTestCase):
         mp = pytest.MonkeyPatch()
         self.addCleanup(mp.undo)
         self.addCleanup(builtin_adoption_pins.load_adoption_pins.cache_clear)
-        pin_this_app(Path(dash.name), mp)
+        pin_this_app(dash, mp)
         crew_log_emit.reset_caches()
         chat_slot_crew_log.reset_budgets_for_tests()
         crew_store.forget_folds()
@@ -152,7 +158,7 @@ class _CrewRouteCase(unittest.IsolatedAsyncioTestCase):
         self.addCleanup(crew_log_emit.drain_for_shutdown, 2.0)
         # The app every request carries unless a test builds its own: its state holds
         # each crew's slot, which serves on the crew log unit the crew records into.
-        self.slots = CrewLogSlots(Path(dash.name))
+        self.slots = CrewLogSlots(dash)
         self.state = self.slots.state
         self.app = web.Application()
         with warnings.catch_warnings():

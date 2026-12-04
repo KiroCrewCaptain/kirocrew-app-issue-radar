@@ -423,7 +423,9 @@ def test_an_unreadable_legacy_row_refuses_the_write_and_is_named(tmp_path, caplo
         crew_dir / cs._ITEMS_CARRIED_MARKER
     ).exists(), "an unreadable row leaves the carry unfinished"
     assert (crew_dir / cs._ITEMS_CARRY_BEGUN_MARKER).exists()
-    assert any("2252.json" in rec.getMessage() for rec in caplog.records), "the row is named"
+    assert any(
+        "2252.json" in rec.getMessage() for rec in caplog.records if rec.name == cs.logger.name
+    ), "the row is named"
 
     torn.write_bytes(good_bytes)
     _record(tmp_path, cid, sid, 7, {"next": "still on it"}, "claim", "progress")

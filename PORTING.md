@@ -423,6 +423,14 @@ the imports differ:
 | #28199 | a bulk approve row keeps its real head-read error |
 | #37394 | `crew_store_records.py`'s settings comment names `_validated_text_setting` |
 | #38050 | `tests/test_crew_store_non_utf8.py` takes pytest's `tmp_path` for the store root |
+| #35514 | `tests/test_issue_radar_crew_runtime_wake_failed_reads.py`: a failed comment or open-issues read in the wake sweep wakes nobody and leaves `crew-wake-checks.json` byte-identical (on the `ctx.chat_slots` stand-in) |
+| #38046 | the crew route helper, fabric, runtime and triage-model tests take their store roots and crew log homes from `tmp_path` |
+| #37888 | the auto-merge test's store root from `tmp_path` |
+| #37622 | the wake tests' store root from `tmp_path` |
+| #45144 | the crew store's caplog reads only the logger under test (the one test it touched, the read-back miss, went with `_landed_since`; the carry's named-row check takes the filter) |
+| #43419 | the agent-tool identity pin follows the shared writer into `publish_pid_tenants` |
+| #13619 | the pick-generation writers table names Switch All Sessions' second commit |
+| #45066 | the no-backend-trust pin names the Spec Builder app |
 | #33830 | a reset's unrecorded unit is listed last on the crew ledger read (`_host.causal_units`) |
 | #34236 | `glab` on Windows is offered through winget (`_host.PROVIDER_WINGET_ID`) |
 | #33132, #33667 | the Investigate and Review buttons and the remaining action buttons keep focus while busy (the host's `Btn` `busy`) |
