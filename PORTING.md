@@ -153,8 +153,8 @@ change here.
 
 ## What carried over unchanged
 
-- `app.json` `name` (`issue-radar`), `version` (`0.1.2`, the version the wheel
-  built-in carries once Kiro Crew pins this release), `author`,
+- `app.json` `name` (`issue-radar`), `version` (`0.1.3`, at or after the `0.1.2` the
+  wheel built-in carries, so an adoption is never a downgrade), `author`,
   `permissions` (`api` `/api/apps/issue-radar` and `/api/apps/issue-radar/*`,
   `network`, `storage`, `workerAutoApprove`, and `githubCli`, the 37 `gh` commands this app
   runs, which Kiro Crew App Kit level 31 adds to the built-in's own manifest so the gateway
@@ -242,22 +242,22 @@ refusal), never run some other way, and `register_routes` names the gap in
 | `kiro_crew.config.loader.KiroCrewConfig` | `gitlab_client.py:57`, `http_routes/ai.py:21`, `routes.py:88` | The SDK's `gitlab_hosts` (level 22) and `ui_language` (level 26) | The GitLab allowlist reads empty (no self-managed host), the AI language falls back to the browser's |
 | `kiro_crew.context.ui_language_tag`, `normalize_ui_language_tag` | `http_routes/ai.py:22` | The SDK's `ui_language` and `normalize_ui_language_tag` (level 26) | No language directive and no hint (English prose) |
 | `kiro_crew.llm_helpers.stream_and_collect`, `ToolApprovalPolicy`, `parse_llm_json`; `kiro_crew.shared_crew.admission_gate.actor_budget`, `turn_gate.run_admitted_or_raise`; `kiro_crew.dashboard.request_priority.owner_start_priority` | `http_routes/ai.py:223-234`, `:280`, `recommendations.py:209`, `tagging.py:150` | `ctx.turns.run_oneshot(..., on_behalf_of=request)` (level 26, `permissions.agentTurns`); `parse_llm_json` restated (`llm_json.py`) | AI summaries, label recommendations and tagging answer an error |
-| `kiro_crew.config.paths.data_home`, `kiro_crew.constants.env_file_display` | `crew_store*.py`, `pipeline_fold.py:45` | A crew-log seam (below) and a read of the gateway's usage ledger | Crew writes and the pipeline's cost columns are refused |
-| `kiro_crew.crew_log` (`emit`, `projection`, `resolve.unit_for_session_key`, `schema.Entry`, `KIND_SESSION`, `store.CrewLog`, `log_exception_text`, `session_units_for_slot`) and the `RADAR_*` vocabularies of `crew_log.entry_types` | `crew_store_carry.py:17-20`, `:456`, `:477`, `:541`, `crew_store_ledger.py:15-17`, `:243-257`, `:370`, `crew_store_log.py:17-19`, `:172`, `:205`, `crew_store_records.py:24-35`, `:707`, `crew_routes.py:219` | An app-scoped crew-log seam (append and fold the app's own entry type) | The crew ledger is unavailable (the routes answer the built-in's `crew_log_unavailable` 409). The vocabularies fall back to the values core declares today (`tests/test_host_surface.py` pins them equal) |
-| `request.app["state"]` (`get_or_create_slot`, `get_slot`, `_slots`, `conversation_log`), `kiro_crew.dashboard.chat_runner._run_chat`, `chat_persistence.rehydrate_slot_from_history_async`, `chat_utils.slot_history_key`, `session_control.arm_model_switch_reset` / `model_switch_deferred` | `crew_runtime_session.py:17-19`, `:187-260`, `crew_model.py:47`, `crew_routes.py:222`, `:807`, `:861`, `:920` | An app-owned chat slot API (create, title, run a turn, switch its model) | Crews take no turn |
-| `kiro_crew.autonudge.get_instance`, `autonudge_service.model.*_FAILURE_REASON` | `crew_runtime_session.py:26`, `crew_runtime_supervision.py:20` | An AutoNudge loop API scoped to the app's own slots | Crews are not re-woken on their idle timer |
-| `kiro_crew.apps.teardown` (`register_slot_close_hook`, `register_slot_close_undo_hook`, the app-disable hook registry) | `crew_runtime_supervision.py:17-19` | Slot-close and app-disable hooks for an app | A dismissed crew tab is resurrected by the next sweep; a disable stops crews on the next 60 s sweep |
+| `kiro_crew.config.paths.data_home`, `kiro_crew.constants.env_file_display` | `crew_store*.py`, `pipeline_fold.py:45` | `ctx.data_home` (level 26) where a path is named; the crew-log switch text is gone with the emitter | Crew writes and the pipeline's cost columns are refused |
+| `kiro_crew.crew_log` (`emit`, `projection`, `resolve.unit_for_session_key`, `schema.Entry`, `KIND_SESSION`, `store.CrewLog`, `log_exception_text`, `session_units_for_slot`) and the `RADAR_*` vocabularies of `crew_log.entry_types` | `crew_store_carry.py:17-20`, `:456`, `:477`, `:541`, `crew_store_ledger.py:15-17`, `:243-257`, `:370`, `crew_store_log.py:17-19`, `:172`, `:205`, `crew_store_records.py:24-35`, `:707`, `crew_routes.py:219` | `ctx.chat_slots.append_log_entry` and `read_log` (level 30), with `legacy=True` (level 47) for the built-in's `radar/recorded` entries; the fold is the app's own (`crew_ledger_fold.py`) and so is the vocabulary (`crew_vocab.py`, pinned equal to core's while core declares it) | The crew ledger is unavailable (the routes answer the built-in's `crew_log_unavailable` 409) |
+| `request.app["state"]` (`get_or_create_slot`, `get_slot`, `_slots`, `conversation_log`), `kiro_crew.dashboard.chat_runner._run_chat`, `chat_persistence.rehydrate_slot_from_history_async`, `chat_utils.slot_history_key`, `session_control.arm_model_switch_reset` / `model_switch_deferred` | `crew_runtime_session.py:17-19`, `:187-260`, `crew_model.py:47`, `crew_routes.py:222`, `:807`, `:861`, `:920` | `ctx.chat_slots` (`open`, `get`, `slots`, `status`, `restore`, `set_title`, `send`, `set_model`, `transcript`, levels 7 to 47; `crew_slots.py`) | Crews take no turn |
+| `kiro_crew.autonudge.get_instance`, `autonudge_service.model.*_FAILURE_REASON` | `crew_runtime_session.py:26`, `crew_runtime_supervision.py:20` | `ctx.chat_slots.arm_nudge`, `nudges()` and `nudge_stop_reasons()` (levels 7, 24, 37) | Crews are not re-woken on their idle timer |
+| `kiro_crew.apps.teardown` (`register_slot_close_hook`, `register_slot_close_undo_hook`, the app-disable hook registry) | `crew_runtime_supervision.py:17-19` | `ctx.chat_slots.set_close_hooks` (level 24); the app's own `on_shutdown` hook for a disable | A dismissed crew tab is resurrected by the next sweep; a disable stops crews on the next 60 s sweep |
 | `kiro_crew.apps.manager.is_app_enabled`, `app_lifecycle_lock` | `routes.py:87`, `pipeline_routes.py:25`, `crew_runtime_supervision.py:18`, `ci_watch.py:48` | `ctx.lifecycle.is_enabled()` and `ctx.lifecycle.admit()` (`_host.is_app_enabled`, `_host.admitted`) | Routes answer 403, crews stand down, CI watch pushes nothing |
 | `kiro_crew.apps.worker_auto_approve.WorkerAutoApprove` (the wheel's; the snapshot imported `kiro_crew.safety_override`) | `crew_runtime_session.py:17` | `ctx.auto_approve` (merged, #32667): see the first section | Not a gap |
-| `kiro_crew.dashboard.chat_utils_slots.revoke_slot_trust` | `crew_runtime_supervision.py` (two stop paths, #30864) | (a revocation helper) | The slot's `_trust` flag alone is cleared |
-| `kiro_crew.dashboard.gateway_notice` (`GATEWAY_NOTICE_CREW_TURN_NO_PERMIT`, `gateway_notice_meta`) | `crew_runtime_session.py` (#26497) | (a localization token on a status row) | The no-permit card keeps its English text |
-| `kiro_crew.crew_log.projection_radar.RADAR_TEXT_LIMIT` | `crew_answer_store.py` (#21541) | (a constant) | The value core declares today (`tests/test_host_surface.py`) |
-| `kiro_crew.session_ledger_control._causal_units` | `crew_store_log.py` (#33830) | The same crew-log seam (its unit order) | The earlier order: every unrecorded unit folds first, so a reset's new session may refold the crew's ledger cold; the record folded is the same |
+| `kiro_crew.dashboard.chat_utils_slots.revoke_slot_trust` | `crew_runtime_supervision.py` (two stop paths, #30864) | `ctx.chat_slots.revoke_trust` (level 24) | Nothing is revoked beyond the grant (`ctx.auto_approve.release_slot`) |
+| `kiro_crew.dashboard.gateway_notice` (`GATEWAY_NOTICE_CREW_TURN_NO_PERMIT`, `gateway_notice_meta`) | `crew_runtime_session.py` (#26497) | None: `ctx.chat_slots.send` runs the turn through the gateway's guarded start, which writes its own failure card | Not a gap |
+| `kiro_crew.crew_log.projection_radar.RADAR_TEXT_LIMIT` | `crew_answer_store.py` (#21541) | The app's own constant (`crew_vocab.RADAR_TEXT_LIMIT`) | Not a gap |
+| `kiro_crew.session_ledger_control._causal_units` | `crew_store_log.py` (#33830) | `read_log` hands the entries in the slot's durable succession (level 30); the unit-order file is gone | Not a gap |
 | `kiro_crew.github_runner.PROVIDER_WINGET_ID` | `gitlab_client.py` (#34236) | Restated (`provider_cli.PROVIDER_WINGET_ID`) | Not a gap |
 | `kiro_crew.dashboard.handlers.notifications_push`, `kiro_crew.notifications.bus.NotificationPayload` / `NotificationValidationError` | `ci_watch.py:49-50`, `watch.py` | `POST /api/notifications/push` with `ctx.app_token()` over `ctx.gateway_origin()` (`gateway_rest.py`) | No token or origin: the note is dropped and logged |
 | `kiro_crew.hooks`, `kiro_crew.memory.workspace_dir`, `kiro_crew.config.paths.data_home` (the usage shards) | `pipeline_fold.py:42`, `:45-46` | The SDK's `read_bytes_nofollow` and `FileTooLargeError`; `ctx.data_dir / "pipeline"` (D10); `GET /api/usage/turns` with the app token | The pipeline dashboard answers 503 |
 | `kiro_crew.loop_lock.LoopBoundLock` | `routes.py:93` | Restated (`loop_lock.py`) | Not a gap |
-| `kiro_crew.validation.MODEL_PICKER_HIDDEN_MODEL_ID_RE` | `crew_store_records.py:35` | The model-id grammar on the context | No triage model id passes (a crew runs on its agent's model) |
+| `kiro_crew.validation.MODEL_PICKER_HIDDEN_MODEL_ID_RE` | `crew_store_records.py:35` | The SDK's `is_model_picker_id` (level 26) | No triage model id passes (a crew runs on its agent's model) |
 | `kiro_crew.dashboard.handlers.api_models`, `agent_catalog.api_agent_catalog` | (new: `routes._handle_models`, `_handle_agents`) | `ctx.model_list(request)`, `ctx.agent_roster(request)` (level 26) | The crew editor's pickers answer 503 |
 | `kiro_crew._facade_mirror` | `azure_client.py:61`, `crew_runtime.py:51`, `crew_store.py:34`, `github_client.py:23`, `store.py:24` | (pure, stdlib-only) | Vendored as `backend/_facade_mirror.py` |
 
@@ -273,10 +273,9 @@ refusal), never run some other way, and `register_routes` names the gap in
    internal-secret paths). The tools keep their names, descriptions, arguments and
    answers; core forwards a crew call only from a directly identified session and
    sends its key, and the crew is resolved from that key on this app's own routes.
-   Two things still need core: the `agentTools` reader lists only a first-party
-   app's block, read from the shipped wheel manifest (`apps/app_agent_tools.py`),
-   so an adopted record's own `app.json` lists nothing until core reads an adopted
-   copy's block; and the core `radar/recorded` entry type and `radar` fold
+   Core reads an adopted record's own block now, held to the wheel copy's (and to
+   the pin row's frozen copy once the copy is deleted). The core `radar/recorded`
+   entry type and `radar` fold
    (`crew_log/entry_types_ledgers.py`, `crew_log/projection_radar.py`) stay until
    the wheel copy goes: this app writes its own `app:issue-radar/recorded` entry
    and folds it itself, and reads the old type back through the pin row's
