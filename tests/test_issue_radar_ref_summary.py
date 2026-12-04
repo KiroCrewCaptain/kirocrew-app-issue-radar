@@ -14,8 +14,8 @@ Coverage is at three levels:
     ``refresh=1``. Without the handler tests, deleting the cache branch leaves
     every other test green while every hover spends a ``gh`` call.
 
-Every test patches the ``gh`` layer, so no subprocess is spawned (and the
-POSIX-only ``_gh_bin`` guard is never reached — these run on Windows too).
+Every test patches the ``gh`` layer, so no call reaches the gateway
+(``ctx.github_cli``), and these run on Windows too.
 """
 import asyncio
 import json

@@ -34,21 +34,59 @@ from backend import gitlab_client as gl
 
 
 # ── test/test_github_runner.py (TestOneHome) ──────────────────────────────────
+#
+# The built-in re-exported the runner's parser and error class; an installed app
+# cannot import them, so the app restates the parser (``backend.github_repo_url``)
+# and owns the class (``backend.errors``). These hold the restatement to one home
+# in the app, and to the runner's answers.
 
 
 class TestOneHome:
-    def test_github_client_url_parser_is_the_shared_function(self):
-        from backend import github_client
+    def test_github_client_url_parser_is_the_apps_one_function(self):
+        from backend import github_client, github_repo_url
 
-        assert github_client.parse_github_repo_url is runner.parse_github_repo_url
+        assert github_client.parse_github_repo_url is github_repo_url.parse_github_repo_url
 
     def test_repo_url_error_is_one_class_across_layers(self):
+        from backend import errors, github_client, github_repo_url
+
+        assert github_client.RepoUrlError is errors.RepoUrlError
+        assert github_repo_url.RepoUrlError is errors.RepoUrlError
+        with pytest.raises(errors.RepoUrlError):
+            github_client.parse_github_repo_url("https://evil.example/o/r")
+
+    @pytest.mark.parametrize(
+        "link",
+        [
+            "https://github.com/kirodotdev/KiroCrew",
+            "https://www.github.com/o/r.git",
+            "https://GitHub.com/o/r/issues/1",
+            "  https://github.com/a-b/c.d_e  ",
+            "https://github.com/" + "a" * 39 + "/" + "r" * 100,
+            "https://github.com/" + "a" * 40 + "/r",
+            "https://github.com/o/" + "r" * 101,
+            "https://github.com/o",
+            "https://github.com/../r",
+            "https://github.com/o/..",
+            "https://github.com/o/r%0a",
+            "https://github.com/o\n/r",
+            "https://evil.example/o/r",
+            "http://gitlab.com/o/r",
+            "",
+        ],
+    )
+    def test_the_restated_parser_answers_as_the_runner_does(self, link):
         from backend import errors, github_client
 
-        assert errors.RepoUrlError is runner.RepoUrlError
-        assert github_client.RepoUrlError is runner.RepoUrlError
-        with pytest.raises(errors.RepoUrlError):
-            runner.parse_github_repo_url("https://evil.example/o/r")
+        try:
+            want = runner.parse_github_repo_url(link)
+        except runner.RepoUrlError:
+            want = None
+        try:
+            got = github_client.parse_github_repo_url(link)
+        except errors.RepoUrlError:
+            got = None
+        assert got == want
 
 
 # ── src/kiro_crew/apps/builtins/issue_radar/tests/test_core_parity.py ──────────

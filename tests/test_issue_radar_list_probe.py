@@ -16,9 +16,8 @@ regression hides best:
     handler leaves every other test green while ``poll=1`` silently serves the
     TTL-less cache forever.
 
-Every test patches ``_run_gh_api`` or the fetch helpers, so no ``gh`` subprocess
-is spawned (and the POSIX-only ``_gh_bin`` guard is never reached — these run on
-Windows too).
+Every test patches ``_run_gh_api`` or the fetch helpers, so no ``gh`` call reaches
+the gateway (``ctx.github_cli``), and these run on Windows too.
 """
 import asyncio
 import contextlib
