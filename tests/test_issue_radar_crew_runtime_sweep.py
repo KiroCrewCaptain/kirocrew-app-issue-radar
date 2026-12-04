@@ -10,10 +10,13 @@ case. The shared fakes and autouse fixtures live in ``issue_radar_crew_runtime_h
 import asyncio
 import inspect
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
 from unittest import mock
+
+import pytest
 
 from issue_radar_crew_runtime_helpers import (  # noqa: F401 -- the autouse fixtures register by import
     _ANY_STATE,
@@ -1911,3 +1914,130 @@ class TestHumanAnswer(unittest.IsolatedAsyncioTestCase):
             "2026-10-16T10:00:00.123000Z",
         )
         self.assertEqual(cs.normalize_forge_time("yesterday"), "")
+
+
+class SweepDepUnblockTest(unittest.IsolatedAsyncioTestCase):
+    """End-to-end through ``sweep_repo``: the last blocker closing wakes the crew
+    exactly once, and a still-open blocker does not."""
+
+    @pytest.fixture(autouse=True)
+    def _per_test_dirs(self, tmp_path):
+        """Hand ``setUp`` pytest's per-test directory for the radar store root.
+
+        The store ``mkdir``s its root on read, so a late reader can re-create a
+        self-removed directory after cleanup; pytest owns ``tmp_path``.
+        """
+        self._tmp_path = tmp_path
+
+    def setUp(self):
+        self.root = self._tmp_path / "radar-root"
+        self.root.mkdir()
+        self.key = provider.key_from_parts(OWNER, REPO)
+
+    def _seed_item(self, crew_id: str, number: int, phase: str) -> None:
+        # A crew's ledger is the fold of its own crew log, so the item is recorded
+        # through the real write path, as the write route records it.
+        _item(self.root, crew_id, number, phase=phase)
+
+    def _client(self):
+        client = mock.Mock()
+        client.get_issue_detail.return_value = {"comments": 0, "state": "open"}
+        client.enrich_pulls_by_number.return_value = []
+        return client
+
+    async def _sweep(self, client):
+        with (
+            mock.patch.object(provider, "client_for", return_value=client),
+            mock.patch.object(cr.provider, "client_for", return_value=client),
+            mock.patch.object(cr, "wake_crew", new=mock.AsyncMock(return_value=True)) as wake,
+        ):
+            woken = await cr.sweep_repo(_app(_FakeState()), self.key, self.root)
+        return woken, wake
+
+    def _write_graph(self, blocker_state):
+        store_mod.write_deps_cache(
+            OWNER,
+            REPO,
+            [{"blocked": 2201, "blocker": 5, "source": "native"}],
+            {"5": {"kind": "issue", "state": blocker_state, "title": "blocker"}},
+            root=self.root,
+            fetched_at=time.time(),
+        )
+
+    async def test_fires_once_when_the_last_blocker_closes(self):
+        crew = cs.create_crew(OWNER, REPO, {"name": "Andromeda", "unattended": True}, self.root)
+        self._seed_item(crew["id"], 2201, "awaiting-reply")
+
+        # Seed: the blocker is still open.
+        self._write_graph("open")
+        client = self._client()
+        woken, wake = await self._sweep(client)
+        self.assertEqual(woken, {})  # first observation seeds, no wake
+        wake.assert_not_awaited()
+
+        # Make the item due again, then close the blocker.
+        stored = cr.read_signals(OWNER, REPO, self.root)
+        stored[f"{crew['id']}:2201"]["checked_at"] = 0
+        cr.write_signals(OWNER, REPO, stored, self.root)
+        self._write_graph("closed")
+
+        woken, wake = await self._sweep(client)
+        self.assertEqual(woken, {crew["id"]: [cr.SIG_DEP_UNBLOCKED]})
+        wake.assert_awaited_once()
+
+        # A THIRD sweep with the blocker still closed must NOT re-fire.
+        stored = cr.read_signals(OWNER, REPO, self.root)
+        stored[f"{crew['id']}:2201"]["checked_at"] = 0
+        cr.write_signals(OWNER, REPO, stored, self.root)
+        woken, wake2 = await self._sweep(client)
+        self.assertEqual(woken, {})
+        wake2.assert_not_awaited()
+
+    async def test_does_not_fire_while_a_blocker_remains_open(self):
+        crew = cs.create_crew(OWNER, REPO, {"name": "Andromeda", "unattended": True}, self.root)
+        self._seed_item(crew["id"], 2201, "awaiting-reply")
+        # Two blockers; only one closes.
+        store_mod.write_deps_cache(
+            OWNER,
+            REPO,
+            [
+                {"blocked": 2201, "blocker": 5, "source": "native"},
+                {"blocked": 2201, "blocker": 6, "source": "native"},
+            ],
+            {
+                "5": {"kind": "issue", "state": "open", "title": ""},
+                "6": {"kind": "issue", "state": "open", "title": ""},
+            },
+            root=self.root,
+            fetched_at=time.time(),
+        )
+        client = self._client()
+        await self._sweep(client)
+        stored = cr.read_signals(OWNER, REPO, self.root)
+        stored[f"{crew['id']}:2201"]["checked_at"] = 0
+        cr.write_signals(OWNER, REPO, stored, self.root)
+
+        store_mod.write_deps_cache(
+            OWNER,
+            REPO,
+            [
+                {"blocked": 2201, "blocker": 5, "source": "native"},
+                {"blocked": 2201, "blocker": 6, "source": "native"},
+            ],
+            {
+                "5": {"kind": "issue", "state": "closed", "title": ""},
+                "6": {"kind": "issue", "state": "open", "title": ""},
+            },
+            root=self.root,
+            fetched_at=time.time() + 1,
+        )
+        woken, wake = await self._sweep(client)
+        self.assertEqual(woken, {})
+        wake.assert_not_awaited()
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+# ── /deps cold-cache + sweep deps refresh ────────────────────────────────────

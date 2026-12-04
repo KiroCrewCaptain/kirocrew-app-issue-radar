@@ -1451,5 +1451,9 @@ def register_crew_routes(app: web.Application) -> None:
     _add("POST", "/issue/comment", _handle_issue_comment)
     # The app's own shutdown (a disable's teardown, an update, the gateway exiting)
     # stops the crews: the grants first, then the loops. Appended before the watcher's
-    # cleanup, so the crews are stopped before the loop that supervises them is.
-    app.on_cleanup.append(crew_runtime.on_app_shutdown)
+    # cleanup, so the crews are stopped before the loop that supervises them is. A
+    # failed append is logged, as the watcher's is, so it cannot break registration.
+    try:
+        app.on_cleanup.append(crew_runtime.on_app_shutdown)
+    except Exception:
+        logger.warning("issue-radar: could not register the crews' shutdown hook", exc_info=True)
