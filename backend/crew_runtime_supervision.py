@@ -914,12 +914,12 @@ def revoke_crew_grants(state: Any) -> int:
     cleared = 0
     for slot in crew_slots.own_slots(state):
         key = str(getattr(slot, "key", "") or "")
-        if not _is_crew_slot_key(key):
-            continue
-        # Every crew slot this walk reaches counts as revoked, granted or not: a
-        # reconciliation mid-hop for it must see the disable whatever the slot
-        # carried when the walk arrived. The id comes from the key because the
-        # record may be gone.
+        # Every slot of this app's is a crew's (the app opens no other), and every one
+        # this walk reaches counts as revoked, granted or not: a reconciliation mid-hop
+        # for it must see the disable whatever the slot carried when the walk arrived.
+        # Not filtered by the id grammar, so a slot whose key no longer names a valid
+        # crew still loses its grant. The id comes from the key because the record may
+        # be gone.
         _note_revocation(crew_slots.crew_id_from_key(key))
         touched = False
         # The grant is read off the SLOT rather than rebuilt from the record: this
