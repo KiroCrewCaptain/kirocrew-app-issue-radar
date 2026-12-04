@@ -119,31 +119,67 @@ class TestHostNamesFailClosed(unittest.TestCase):
 
 
 class TestTheCrewLedgerVocabulary(unittest.TestCase):
-    """Core declares these (it validates every ``radar/recorded`` entry); the
-    fallbacks this app carries for a host without them must equal the host's."""
+    """The crew ledger's vocabulary is the app's own now (``backend/crew_vocab.py``).
 
-    def test_the_fallbacks_are_the_pinned_hosts_values(self) -> None:
-        from kiro_crew.crew_log import entry_types
+    Kiro Crew declared the same values while it validated the built-in's
+    ``radar/recorded`` entry, and the entries the built-in already wrote carry them, so
+    while the pinned host still declares them they must be equal: the app's fold reads
+    those entries with these sets. The text clamp must equal the record tool's own cap.
+    """
 
+    _NAMES = (
+        "RADAR_PHASES",
+        "RADAR_TERMINAL_PHASES",
+        "RADAR_TTL_ACTIVE_PHASES",
+        "RADAR_EDITING_PHASES",
+        "RADAR_EVENT_KINDS",
+        "RADAR_CREW_LEVEL_EVENT_KIND",
+        "RADAR_SKIP_SCOPES",
+        "RADAR_DEFAULT_SKIP_SCOPE",
+        "RADAR_CLEARABLE_FIELDS",
+        "RADAR_CI_KEYS",
+        "RADAR_CI_BOUNDS",
+        "RADAR_LABELS_LIMIT",
+        "RADAR_NUMBER_BOUNDS",
+    )
+
+    def test_the_apps_vocabulary_equals_the_one_core_still_declares(self) -> None:
+        from backend import crew_vocab
+
+        entry_types = pytest.importorskip("kiro_crew.crew_log.entry_types")
+        if not hasattr(entry_types, "RADAR_ENTRY_TYPE"):
+            self.skipTest("the pinned host no longer declares the radar vocabulary")
+        self.assertEqual(crew_vocab.LEGACY_ENTRY_TYPE, entry_types.RADAR_ENTRY_TYPE)
+        for name in self._NAMES:
+            with self.subTest(name=name):
+                self.assertEqual(getattr(crew_vocab, name), getattr(entry_types, name))
+
+    def test_the_fold_limits_equal_the_ones_core_folded_with(self) -> None:
+        from backend import crew_vocab
+
+        projection_radar = pytest.importorskip("kiro_crew.crew_log.projection_radar")
         for name in (
-            "RADAR_ENTRY_TYPE",
-            "RADAR_PHASES",
-            "RADAR_TERMINAL_PHASES",
-            "RADAR_TTL_ACTIVE_PHASES",
-            "RADAR_EDITING_PHASES",
-            "RADAR_EVENT_KINDS",
-            "RADAR_CREW_LEVEL_EVENT_KIND",
-            "RADAR_SKIP_SCOPES",
-            "RADAR_DEFAULT_SKIP_SCOPE",
-            "RADAR_CLEARABLE_FIELDS",
-            "RADAR_NUMBER_BOUNDS",
+            "RADAR_EVENT_LIMIT",
+            "RADAR_PHASE_LINE_LIMIT",
+            "RADAR_TRIED_LIMIT",
+            "RADAR_ITEM_LIMIT",
+            "RADAR_SKIP_LIMIT",
+            "RADAR_TEXT_LIMIT",
+            "RADAR_SCHEMA_VERSION",
         ):
             with self.subTest(name=name):
-                with mock.patch.object(_host, "_host_attr", return_value=None):
-                    module = _host._ET
-                    fallback = _host._const(module, name, getattr(_host, name))
-                self.assertEqual(getattr(entry_types, name), getattr(_host, name))
-                self.assertEqual(fallback, getattr(entry_types, name))
+                self.assertEqual(getattr(crew_vocab, name), getattr(projection_radar, name))
+
+    def test_the_text_clamp_is_the_record_tools_text_cap(self) -> None:
+        from issue_radar_agent_tools_helpers import RECORD_TOOL, shipped
+
+        from backend import crew_vocab
+        from kiro_crew.apps import app_agent_tools
+
+        specs = {f.name: f for f in app_agent_tools.build_tool_schema(shipped(RECORD_TOOL)).fields}
+        for name in ("next", "decision", "why", "tried_approach", "tried_rejected_because"):
+            with self.subTest(field=name):
+                self.assertEqual(specs[name].max_len, crew_vocab.RADAR_TEXT_LIMIT)
 
 
 class TestTheSmallHostReads(unittest.TestCase):
