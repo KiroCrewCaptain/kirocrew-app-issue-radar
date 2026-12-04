@@ -2,7 +2,11 @@
 
 Nothing here reaches the network: ``gh`` is replaced at the client's two
 chokepoints (``_gh_run`` for the GraphQL search, ``_run_gh_api`` for the runs
-read) or at the client functions, and the per-repo record lives in memory.
+read) or at the client functions, and the per-repo record lives in memory. The
+note goes the way it goes in the gateway: through ``gateway_rest`` over HTTP to
+the gateway's REAL ``POST /api/notifications/push`` handler, served on a loopback
+test server whose dashboard state carries a REAL bus and REAL channel settings,
+with the app's token checked by a stand-in for the token middleware.
 
 Covered:
   * with the setting off the watcher makes no CI call and sends no notification;
@@ -12,6 +16,9 @@ Covered:
   * success, in-flight runs and the first (seeding) read stay silent;
   * a ``gh`` error skips the repo and keeps its record;
   * the channel's mute and priority settings apply to the note;
+  * a note the gateway defers (rate limit, delivery or persistence failure, a
+    transport error) is retried, one it refuses (undeclared channel, a disabled
+    or unadmitted app, no token or origin) is recorded and not retried;
   * the setting defaults off and round-trips through the store.
 """
 
@@ -24,25 +31,46 @@ import tempfile
 import threading
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, cast
 from unittest import mock
 
 import pytest
 from aiohttp import web
+from aiohttp.test_utils import TestServer
+from kiro_crew.dashboard.handlers import notifications_push
+from kiro_crew.notifications.bus import NotificationBus
+from kiro_crew.notifications.settings import ChannelSettings
 
 from backend import (
+    _host,
     ci_watch,
     github_client,
     provider,
     store,
     watch,
 )
-from kiro_crew.notifications.bus import NotificationBus
-from kiro_crew.notifications.settings import ChannelSettings
+from harness import make_ctx
 
 _KEY = provider.key_from_parts("o", "r")
 _CHANNEL = "issue-radar.ci-failure"
 _APP_JSON = Path(ci_watch.__file__).resolve().parents[1] / "app.json"
+_TOKEN = "app-token-for-issue-radar"
+
+
+class _Limiter:
+    """The per-app rate limiter's surface the push route uses."""
+
+    def __init__(self) -> None:
+        self.allowed = True
+        self.asked: list[str] = []
+
+    def allow(self, app_name: str) -> bool:
+        self.asked.append(app_name)
+        return self.allowed
+
+    def refund(self, app_name: str) -> None:
+        pass
 
 
 class _State:
@@ -54,9 +82,9 @@ class _State:
 
     def __init__(self, channel_settings: ChannelSettings) -> None:
         self.notes: list[dict[str, Any]] = []
-        self.legacy: list[tuple[str, str]] = []
         self.notification_channel_settings = channel_settings
         self.notification_bus = NotificationBus(self._sink)
+        self.notification_rate_limiter = _Limiter()
         # When set, each delivered note leaves a resolved persistence future with
         # this outcome, as the dashboard's notification coordinator does.
         self.persist_ok: bool | None = None
@@ -71,12 +99,26 @@ class _State:
             fut.set_result(self.persist_ok)
             self.last_notification_persist = fut
 
-    def notify(self, kind: str, title: str, body: str, *, meta: dict | None = None) -> None:
-        self.legacy.append((kind, title))
+
+def _gateway(state: _State) -> web.Application:
+    """The gateway's push route behind a stand-in for its token middleware."""
+
+    @web.middleware
+    async def _token_auth(request: web.Request, handler: Any) -> web.StreamResponse:
+        port = request.url.port
+        if request.cookies.get(f"mc_token_{port}") != _TOKEN:
+            return web.json_response({"error": "unauthorized"}, status=401)
+        request["app"] = "issue-radar"
+        return await handler(request)
+
+    app = web.Application(middlewares=[_token_auth])
+    app["state"] = state
+    app.router.add_post("/api/notifications/push", notifications_push.api_push_notification)
+    return app
 
 
-def _app(state: _State) -> web.Application:
-    return cast(web.Application, {"state": state})
+async def _admitted(check=None, *, timeout=5.0):
+    return SimpleNamespace(admitted=True, timed_out=False)
 
 
 def _graphql_stdout(viewer: str, nodes: list[Any]) -> str:
@@ -106,7 +148,8 @@ def _run(run_id: int, conclusion: str | None, *, attempt: int = 1, status: str =
 
 
 class _Base(unittest.IsolatedAsyncioTestCase):
-    """Shared fixtures: temp notification settings, in-memory CI record, gh fakes."""
+    """Shared fixtures: temp notification settings, in-memory CI record, gh fakes,
+    and the gateway's push route on a loopback server the bound context names."""
 
     @pytest.fixture(autouse=True)
     def _per_test_dirs(self, tmp_path):
@@ -134,10 +177,11 @@ class _Base(unittest.IsolatedAsyncioTestCase):
             p = mock.patch.object(ci_watch.store, name, side_effect=fake)
             p.start()
             self.addCleanup(p.stop)
+        # The route's own manifest read: this app, enabled, declaring its channels.
         p = mock.patch.object(
-            ci_watch.notifications_push,
+            notifications_push,
             "_resolve_app_channels",
-            return_value={"ci-failure": "default"},
+            return_value={"ci-failure": "default", "new-issues": "default"},
         )
         p.start()
         self.addCleanup(p.stop)
@@ -146,6 +190,24 @@ class _Base(unittest.IsolatedAsyncioTestCase):
         self.nodes: list[dict[str, Any]] = []
         self.runs: dict[str, list[dict[str, Any]]] = {}
         self.runs_reads: list[str] = []
+
+    async def asyncSetUp(self) -> None:
+        self.server = TestServer(_gateway(self.state), host="127.0.0.1")
+        await self.server.start_server()
+        origin = f"http://127.0.0.1:{self.server.port}"
+
+        async def _token() -> str:
+            return _TOKEN
+
+        self.ctx = make_ctx(
+            app_token=_token,
+            gateway_origin=lambda: origin,
+            lifecycle=SimpleNamespace(admit=_admitted, is_enabled=lambda: True),
+        )
+        _host.bind(self.ctx)
+
+    async def asyncTearDown(self) -> None:
+        await self.server.close()
 
     def _read_record(self, owner: str, repo: str, root: Any = None) -> tuple[dict[str, Any], int]:
         record = {"seeded": self.record["seeded"], "notified": dict(self.record["notified"])}
@@ -174,7 +236,7 @@ class _Base(unittest.IsolatedAsyncioTestCase):
             mock.patch.object(github_client, "_gh_run", side_effect=self._gh_run),
             mock.patch.object(github_client, "_run_gh_api", side_effect=self._run_gh_api),
         ):
-            await ci_watch.poll_ci_failures(_app(self.state), [_KEY])
+            await ci_watch.poll_ci_failures([_KEY])
 
 
 class TestSettingOff(_Base):
@@ -189,7 +251,7 @@ class TestSettingOff(_Base):
             mock.patch.object(github_client, "_gh_run") as gh_run,
             mock.patch.object(github_client, "_run_gh_api") as gh_api,
         ):
-            await watch._poll_once(_app(self.state))
+            await watch._poll_once()
         self.assertEqual(gh_api.call_count, 0)
         return gh_run
 
@@ -214,13 +276,13 @@ class TestSettingOff(_Base):
         with mock.patch.object(watch.ci_watch, "poll_ci_failures", new=mock.AsyncMock()) as poll:
             await self._sweep(settings)
         poll.assert_awaited_once()
-        self.assertEqual(poll.await_args_list[0].args[1], [_KEY])
+        self.assertEqual(poll.await_args_list[0].args[0], [_KEY])
 
     async def test_non_github_repo_is_never_ci_polled(self) -> None:
         gl = provider.key_from_parts("g", "p", "gitlab", "gitlab.com")
         self.assertFalse(ci_watch.opted_in({"notify_on_own_pr_ci_failure": True}, gl))
         with mock.patch.object(github_client, "_gh_run") as gh_run:
-            await ci_watch.poll_ci_failures(_app(self.state), [gl])
+            await ci_watch.poll_ci_failures([gl])
         gh_run.assert_not_called()
 
 
@@ -239,7 +301,6 @@ class TestFailureAlerts(_Base):
         self.assertNotIn("wf12", note["body"])
         self.assertEqual(note["url"], "/issue-radar")
         self.assertEqual(note["run_url"], "https://github.com/o/r/actions/runs/11")
-        self.assertEqual(self.state.legacy, [])
         # The same failure read again on the next cycle stays quiet.
         ci_watch._settled.clear()
         await self._cycle()
@@ -297,7 +358,7 @@ class TestFailureAlerts(_Base):
                 github_client, "_run_gh_api", side_effect=github_client.GhCliError("net")
             ),
         ):
-            await ci_watch.poll_ci_failures(_app(self.state), [_KEY])
+            await ci_watch.poll_ci_failures([_KEY])
         self.assertEqual(self.writes, [])
         self.assertEqual(self.state.notes, [])
 
@@ -317,7 +378,7 @@ class TestFailureAlerts(_Base):
             mock.patch.object(github_client, "_gh_run", side_effect=self._gh_run),
             mock.patch.object(github_client, "_run_gh_api", side_effect=flaky),
         ):
-            await ci_watch.poll_ci_failures(_app(self.state), [_KEY])
+            await ci_watch.poll_ci_failures([_KEY])
         self.assertEqual(self.writes, [])
         await self._cycle()  # head A settled last cycle, but the repo is not seeded
         self.assertEqual(self.record, {"seeded": True, "notified": {"21": 1}})
@@ -335,9 +396,7 @@ class TestFailureAlerts(_Base):
 
         self.nodes = [_pr_node(7, "me", "a" * 40)]
         self.runs = {"a" * 40: [_run(11, "failure")]}
-        with mock.patch.object(
-            ci_watch.notifications_push, "_resolve_app_channels", side_effect=resolve
-        ):
+        with mock.patch.object(notifications_push, "_resolve_app_channels", side_effect=resolve):
             await self._cycle()
         self.assertEqual(len(self.state.notes), 1)
         self.assertTrue(threads)
@@ -361,7 +420,7 @@ class TestFailureAlerts(_Base):
             mock.patch.object(github_client, "_gh_run", side_effect=self._gh_run),
             mock.patch.object(github_client, "_run_gh_api", side_effect=runs_then_reset),
         ):
-            await ci_watch.poll_ci_failures(_app(self.state), [_KEY])
+            await ci_watch.poll_ci_failures([_KEY])
         self.assertEqual(self.state.notes, [])
         self.assertEqual(self.writes, [])
 
@@ -373,7 +432,7 @@ class TestFailureAlerts(_Base):
             mock.patch.object(github_client, "_run_gh_api", side_effect=self._run_gh_api),
             self.assertLogs("kirocrew.app.issue-radar", level="WARNING") as logs,
         ):
-            await ci_watch.poll_ci_failures(_app(self.state), [_KEY])
+            await ci_watch.poll_ci_failures([_KEY])
         self.assertEqual(self.runs_reads, [])
         self.assertEqual(self.writes, [])
         self.assertIn("o/r", "\n".join(logs.output))
@@ -405,7 +464,7 @@ class TestFailureAlerts(_Base):
             mock.patch.object(github_client, "_gh_run", return_value=failed),
             mock.patch.object(github_client, "_run_gh_api") as gh_api,
         ):
-            await ci_watch.poll_ci_failures(_app(self.state), [_KEY])
+            await ci_watch.poll_ci_failures([_KEY])
         gh_api.assert_not_called()
         self.assertEqual(self.writes, [])
 
@@ -438,21 +497,17 @@ class TestChannelControls(_Base):
         self.assertFalse(self.state.notes[0].get("silenced", False))
 
     async def test_rate_limiter_is_shared(self) -> None:
-        limiter = mock.Mock()
-        limiter.allow.return_value = False
-        self.state.notification_rate_limiter = limiter  # type: ignore[attr-defined]
+        self.state.notification_rate_limiter.allowed = False
         await self._cycle()
-        limiter.allow.assert_called_once_with("issue-radar")
+        self.assertEqual(self.state.notification_rate_limiter.asked, ["issue-radar"])
         self.assertEqual(self.state.notes, [])
 
     async def test_rate_limited_note_is_retried_next_cycle(self) -> None:
-        limiter = mock.Mock()
-        limiter.allow.return_value = False
-        self.state.notification_rate_limiter = limiter  # type: ignore[attr-defined]
+        self.state.notification_rate_limiter.allowed = False
         await self._cycle()
         self.assertEqual(self.state.notes, [])
         self.assertEqual(self.record["notified"], {})
-        limiter.allow.return_value = True
+        self.state.notification_rate_limiter.allowed = True
         await self._cycle()
         self.assertEqual(len(self.state.notes), 1)
         self.assertEqual(self.record["notified"], {"11": 1})
@@ -475,11 +530,58 @@ class TestChannelControls(_Base):
         self.assertEqual(self.record["notified"], {"11": 1})
 
     async def test_unavailable_channel_is_recorded_not_retried(self) -> None:
+        with mock.patch.object(notifications_push, "_resolve_app_channels", return_value=None):
+            await self._cycle()
+        self.assertEqual(self.state.notes, [])
+        self.assertEqual(self.record["notified"], {"11": 1})
+
+    async def test_an_undeclared_channel_is_recorded_not_retried(self) -> None:
         with mock.patch.object(
-            ci_watch.notifications_push, "_resolve_app_channels", return_value=None
+            notifications_push, "_resolve_app_channels", return_value={"other": "default"}
         ):
             await self._cycle()
         self.assertEqual(self.state.notes, [])
+        self.assertEqual(self.record["notified"], {"11": 1})
+
+    async def test_an_unadmitted_app_pushes_nothing_and_records_it(self) -> None:
+        async def _refused(check=None, *, timeout=5.0):
+            return SimpleNamespace(admitted=False, timed_out=False)
+
+        self.ctx.lifecycle = SimpleNamespace(admit=_refused, is_enabled=lambda: False)
+        await self._cycle()
+        self.assertEqual(self.state.notes, [])
+        self.assertEqual(self.state.notification_rate_limiter.asked, [])
+        self.assertEqual(self.record["notified"], {"11": 1})
+
+    async def test_no_token_or_origin_sends_nothing(self) -> None:
+        for seams in ({"app_token": None}, {"gateway_origin": lambda: ""}):
+            with self.subTest(seams=sorted(seams)):
+                for name, value in seams.items():
+                    setattr(self.ctx, name, value)
+                ci_watch._settled.clear()
+                self.record = {"seeded": True, "notified": {}}
+                await self._cycle()
+                self.assertEqual(self.state.notification_rate_limiter.asked, [])
+                self.assertEqual(self.record["notified"], {"11": 1})
+        self.assertEqual(self.state.notes, [])
+
+    async def test_a_non_loopback_origin_is_never_called(self) -> None:
+        self.ctx.gateway_origin = lambda: "http://gateway.example:5476"
+        with mock.patch("aiohttp.ClientSession") as session:
+            await self._cycle()
+        session.assert_not_called()
+        self.assertEqual(self.record["notified"], {"11": 1})
+
+    async def test_a_transport_failure_is_retried_next_cycle(self) -> None:
+        await self.server.close()
+        await self._cycle()
+        self.assertEqual(self.record["notified"], {})
+        self.server = TestServer(_gateway(self.state), host="127.0.0.1")
+        await self.server.start_server()
+        origin = f"http://127.0.0.1:{self.server.port}"
+        self.ctx.gateway_origin = lambda: origin
+        await self._cycle()
+        self.assertEqual(len(self.state.notes), 1)
         self.assertEqual(self.record["notified"], {"11": 1})
 
     def test_manifest_declares_the_channel(self) -> None:
