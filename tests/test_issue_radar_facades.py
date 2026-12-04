@@ -147,10 +147,8 @@ FACADES = (
                 "_resolve_host",
                 "add_pr_comment",
                 "list_repo_labels",
-                "minimal_env",
                 "quote",
                 "sanitize_cli_stderr",
-                "sel",
             }
         ),
         None,

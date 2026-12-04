@@ -33,6 +33,11 @@ from pathlib import Path
 APP_ROOT = Path(__file__).resolve().parents[1]
 BUNDLE = APP_ROOT / "ui" / "dist" / "index.mjs"
 
+#: Notification channels this repository declares beyond the built-in's: the new-issue
+#: note, which the built-in raised through the dashboard's legacy notify call and an
+#: installed app pushes on a channel of its own (``watch.CHANNEL_NEW_ISSUES``).
+ADDED_NOTIFICATION_CHANNELS = {"new-issues"}
+
 HOST_MODULES = {
     "react",
     "react-dom",
@@ -247,9 +252,20 @@ class TestTheManifest(unittest.TestCase):
         pages = _manifest()["ui"]["pages"]
         self.assertEqual(pages, [{"route": "/apps/issue-radar", "label": "Issue Radar"}])
 
-    def test_the_notification_channel_is_the_built_ins(self) -> None:
-        """A user's per-channel mute and priority are keyed on the channel id."""
-        self.assertEqual(_manifest()["notifications"], _builtin()["notifications"])
+    def test_the_notification_channels_keep_the_built_ins(self) -> None:
+        """A user's per-channel mute and priority are keyed on the channel id, so every
+        channel the built-in declared stays, with the same id and fields; a channel
+        beyond them is one this repository adds, named here and in PORTING.md."""
+        channels = _manifest()["notifications"]["channels"]
+        builtin = _builtin()["notifications"]["channels"]
+        self.assertEqual(set(_manifest()["notifications"]), set(_builtin()["notifications"]))
+        by_id = {channel["id"]: channel for channel in channels}
+        self.assertEqual(len(by_id), len(channels), "a channel id is declared twice")
+        for channel in builtin:
+            with self.subTest(channel=channel["id"]):
+                self.assertEqual(by_id.get(channel["id"]), channel)
+        added = set(by_id) - {channel["id"] for channel in builtin}
+        self.assertEqual(added, ADDED_NOTIFICATION_CHANNELS)
 
     def test_listing_copy_matches_the_bundled_catalogs(self) -> None:
         """One source per string: the l10n block is the catalogs' ``manifest`` subtree,

@@ -387,6 +387,11 @@
         "id": "ci-failure",
         "name": "CI failures on my pull requests",
         "icon": "CircleX"
+      },
+      {
+        "id": "new-issues",
+        "name": "New issues in my repositories",
+        "icon": "CircleDot"
       }
     ]
   },

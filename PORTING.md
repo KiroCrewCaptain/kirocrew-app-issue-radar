@@ -66,25 +66,31 @@ change here.
   `network`, `storage`, `workerAutoApprove`, and `githubCli`, the 37 `gh` commands this app
   runs, which Kiro Crew App Kit level 31 adds to the built-in's own manifest so the gateway
   can run them for the app through `ctx.github_cli` without handing it the token), `platform`, `dependencies.optionalCommands`
-  (`gh`, `glab`, `az`), `notifications.channels` (`ci-failure`),
-  `defaultEnabled: false`, and every display field. `tests/test_manifest_contract.py`
-  compares them with the built-in's manifest (`tests/fixtures/builtin-app.json`).
+  (`gh`, `glab`, `az`), `notifications.channels` (`ci-failure`, kept as it was; this
+  repository adds `new-issues`, see below), `defaultEnabled: false`, and every display
+  field. `tests/test_manifest_contract.py` compares them with the built-in's manifest
+  (`tests/fixtures/builtin-app.json`).
 - Every backend module's logic, byte for byte apart from its imports: the three
   provider clients and their mirror facades, the stores and their caches, the
   crew store, ledger, carry and fabric, the crew runtime and watchdog, the
   pipeline fold, the watcher and CI watch, every route handler's method, path,
   validation, status codes and response shape, and the facade mirrors
   (`kiro_crew._facade_mirror`, vendored as `backend/_facade_mirror.py`: pure,
-  stdlib-only).
+  stdlib-only), except where a host call moved to a public seam (the table below).
 - Where the data lives: `<data home>/apps/issue-radar/data/` (`config.json`,
   `repos/<provider>/<host>/<owner>/<repo>/...`, the crews). The gateway hands the
   hooks the same directory as `ctx.data_dir`, so a user's connected repos,
   settings, caches, investigations and crews are read as they are. The crew
   ledger's entries stay in core's crew log (`<data home>/crew-log/`), outside the
   app directory, so an adoption's tree swap does not touch them.
-- The vendor-CLI posture: no credential of the app's own; `gh` through the
-  host's runner (minimal env, audit-or-deny SEL write), `glab` and `az` through
-  the app's own hardened spawns with the host's critical SEL audit.
+- The vendor-CLI posture: no credential of the app's own. `gh` runs in the gateway
+  through `ctx.github_cli` (owner ruling D5, option A): only the catalog commands
+  `permissions.githubCli` declares and the owner approved, with the gateway's trusted
+  `gh`, a minimal environment and an audit row per call; the token never reaches the
+  app. `glab` and `az` keep the app's own hardened spawns, with every host control from
+  the backend SDK (the provider-CLI lookup and provenance check, `minimal_env`, the
+  session-bus pin) and an audit-or-deny `ctx.audit.record_or_raise` row before each
+  spawn.
 - The crews' chat slots keep their keys and their app provenance (`issue-radar`).
 
 ## What changed, and why
@@ -92,18 +98,25 @@ change here.
 | Built-in | Here | Why |
 |---|---|---|
 | `"backend": {"routes": "backend.routes:register_routes"}` (`app.json:52-54`) and the package re-export (`__init__.py:13`) | `"backend": {"hooks": {"routes", "on_startup", "on_shutdown"}}`, all three in `backend/app_hooks.py` | Top-level `backend.routes` is read only by the built-in boot loop. An external app's routes go through `RouteRegistry`, its lifecycle through the hook dispatcher. |
-| `register_routes(app)` adding 63 absolute routes to `app.router` and appending `app.on_startup` / `app.on_cleanup` (`backend/routes.py:742-842`, `crew_routes.py:1354`, `pipeline_routes.py:339`) | `register_routes(ctx) -> list[Route]`: the same registration body (`routes._register_on`) run against a collector that records relative route records; `on_startup(ctx)` / `on_shutdown(ctx)` run the collected callbacks with `ctx.http_app` | The `hooks.routes` contract. `Route` is the app's own frozen dataclass (`backend/_host.py`), accepted structurally from App Kit level 1. The handlers keep their one-argument shape; the registry's `(request, ctx)` call goes through an adapter. The gateway executes the hook file once per hook, so the shared state lives in `routes` (imported once). |
+| `register_routes(app)` adding 63 absolute routes to `app.router` and appending `app.on_startup` / `app.on_cleanup` (`backend/routes.py:742-842`, `crew_routes.py:1354`, `pipeline_routes.py:339`) | `register_routes(ctx) -> list[Route]`: the same registration body (`routes._register_on`) run against a collector that records relative route records; `on_startup(ctx)` / `on_shutdown(ctx)` await each collected callback with no argument | The `hooks.routes` contract. `Route` is the app's own frozen dataclass (`backend/_host.py`), accepted structurally from App Kit level 1. The handlers keep their one-argument shape; the registry's `(request, ctx)` call goes through an adapter. The gateway executes the hook file once per hook, so the shared state lives in `routes` (imported once). |
 | `/deps` refresh registries written onto the gateway's application (`http_routes/deps.py:88-110`, `app[...] = ...`) | Held in `http_routes/deps.py` (`_APP_REGISTRIES`, a weak map keyed by the application) | The gateway's application is frozen once it serves; an app must not write to it. |
-| `_require_enabled` reading `apps.manager.is_app_enabled` (`routes.py:385`) | Kept, through `_host.is_app_enabled`; a gateway that cannot say reads as disabled | Defence in depth beside the registry's own deregistration on disable. |
+| `_require_enabled` reading `apps.manager.is_app_enabled` (`routes.py:385`, `pipeline_routes.py:25`, `watch.py`) | Kept, through `_host.is_app_enabled` (`ctx.lifecycle.is_enabled`, off the loop); a gateway that cannot say reads as disabled | Defence in depth beside the registry's own deregistration on disable. |
+| `gh` through `github_runner.run_gh` with `audit_caller="core:issue-radar"` (`github_transport.py:10`, `github_client.py:23`) | `ctx.github_cli.run(args, timeout=, input_text=)` in `github_transport.run`, the one function every reader reaches; each refusal and failure is mapped to the app's own classes (`gh_unavailable` to `GhSetupError("not_installed")`, the rest to `GhCliError`) | D5. The patch seams (`github_client._gh_run`, `_run_gh_api`, `github_transport.run`) are unchanged; `tests/test_github_cli_catalog.py` holds every argv the readers build to `app.json`'s `githubCli` list with the gateway's own matcher. |
+| `github_runner.parse_github_repo_url` / `RepoUrlError`, `PROVIDER_WINGET_ID`, `loop_lock.LoopBoundLock`, `llm_helpers.parse_llm_json` | Restated: `backend/github_repo_url.py` (and `errors.RepoUrlError`), `backend/provider_cli.PROVIDER_WINGET_ID`, `backend/loop_lock.py`, `backend/llm_json.py` | Pure helpers with no host policy; an installed app cannot import them. |
+| `glab` / `az`: `source_providers.provider_executable_candidates` + `_validate_provider_executable`, `registry.minimal_env`, `github_runner.apply_session_bus_address`, `sel()` (`gitlab_client.py`, `azure_client_cli.py`) | `backend/provider_cli.py`: the SDK's `provider_executable_candidates` and `vetted_executable` (`None` refuses), `minimal_env`, `apply_session_bus_address`, and `ctx.audit.record_or_raise` before every spawn | D5 keeps their spawn in the app. A missing SDK name refuses the spawn (`ProviderCliError`). |
+| The AI one-shots through `state.sessions` + `llm_helpers.stream_and_collect` + `run_admitted_or_raise` (`http_routes/ai.py:211-260`) | `ctx.turns.run_oneshot(prompt, label=, on_behalf_of=request)` (`_run_oneshot_model`; labels `issue-ai`, `pull-ai`, `label-reco`, `tagging`) | The level-26 seam runs the same tool-less `kirocrew-lite` session under the same admission and priority, charged to the person who clicked. Needs `permissions.agentTurns`. |
+| The UI language through `KiroCrewConfig` + `context.ui_language_tag` / `normalize_ui_language_tag` (`http_routes/ai.py:21-22`), the GitLab allowlist through `KiroCrewConfig` (`gitlab_client.py:57`) | The SDK's `ui_language`, `normalize_ui_language_tag` and `gitlab_hosts` (level 26 / 22) | Read-only config views. |
+| New-issue and CI-failure notifications through `state.notify` / the bus (`watch.py`, `ci_watch.py:48-50`) | `POST /api/notifications/push` with the app's own token (`backend/gateway_rest.py`), on the `new-issues` and `ci-failure` channels; the CI watch is admitted first through `ctx.lifecycle.admit` | The push route registers the declared channel, holds the app's lifecycle lock, rate limits and persists. The new-issue note gains a channel of its own (`new-issues`, added to `app.json`), so its mute and priority are the person's to set. |
+| The pipeline's trail and queue under `memory.workspace_dir()`, its cost columns from `<data home>/usage/tokens` (`pipeline_fold.py:45-46`, `:1306`) | `ctx.data_dir / "pipeline"` (D10), read through the SDK's `read_bytes_nofollow`; each slot's turns from `GET /api/usage/turns?slot=` with the app token | D10: no path into the data home. The route answers only rows stamped `issue-radar`, so a session the scheduled jobs ran shows no cost (see gaps). Needs the exact `=/api/usage/turns` entry in `permissions.api`. |
 | `require_owner_dashboard_request(request, "issue_radar.<verb>")` at 32 call sites (`http_routes/*.py`, `crew_routes.py:493`, `routes.py:455`) | The same name, now `_host.require_owner_dashboard_request`, which calls `ctx.require_owner(request, "<verb>")` | The App Kit level-1 owner gate, the same host gate. A denial is audited as `issue-radar.<verb>` (the built-in wrote `issue_radar.<verb>`). A gateway without the seam refuses every caller. |
 | `sel().log_api_access(caller="core:issue-radar", operation="issue_radar.<op>", source="builtin-app")` for route audits (`routes.py:400-410`) | `ctx.audit.record(op, outcome, resources=..., error=...)` (`_host.audit`) | The level-0 audit seam. Rows now read caller `app:issue-radar`, operation `issue-radar.<op>`, source `app`. No seam is a logged warning, as a failed SEL write was. |
 | `security.redact`, `redact_credentials`, `redact_exfiltration_urls` (`http_routes/ai.py:281`, `recommendations.py:73`, `tagging.py:151`, `pipeline_fold.py:47`, `azure_client_writes.py:12`, `crew_runtime_session.py:31`) | `ctx.scrub.outbound(text).text` (`_host.scrub_text`), under the same names | The level-0 scrub seam runs the same baseline passes and then the active policy. No scrubber, a raising one, or one that answers no text: the whole string is masked. |
-| `apps.manager.app_data_dir` / `app_dir` (`store_repos.py:20`, `store.py:212`, `pipeline_fold.py:44`) | `ctx.data_dir` (created owner-only through the host's `owner_only_files.ensure_directory`, else `0700` by hand) | The App Kit data directory, the same path. |
+| `apps.manager.app_data_dir` / `app_dir` (`store_repos.py:20`, `store.py:212`, `pipeline_fold.py:44`) | `ctx.data_dir` (created owner-only through the SDK's `ensure_owner_only_dir`; without it the read or write is refused) | The App Kit data directory, the same path. |
 | `dashboard.handlers._shared.string_field_error` (`routes.py:455`) | `_host.string_field_error`, the same 400 | A few lines with no policy. |
 | Absolute self-imports `kiro_crew.apps.builtins.issue_radar.backend.*` (every module) and the facades' dotted owner names (`store.py:41`, `github_client.py:68`, `azure_client.py:94`, `crew_store.py:52`, `crew_runtime.py:600`) | Relative imports; `f"{__package__}.<owner>"` | Hook files load into a synthetic package named after the app; `tests/test_manifest_contract.py` loads the hooks through the gateway's own module loader. |
 | Loggers `kiro_crew.apps.builtins.issue_radar.backend.store` / `.crew_store` (`store_repos.py:23`, `crew_store_records.py:39`) and those classes' `__module__` | `<package>.store` / `<package>.crew_store` | The module's own package name; the other modules already logged as `kirocrew.app.issue-radar`. |
-| SEL caller of the `gh`/`glab`/`az` spawn audits: `core:issue-radar` | Unchanged | The host's runner namespaces the operation from it (`issue_radar.gh_run`) and its audit-or-deny contract is the host's; changing the identity is the host's call at adoption. |
-| (none) | `GET /gitlab-hosts`, `GET /models`, `GET /agents`, `GET /pipeline/live-slots` | The built-in page read four things from the dashboard itself: the GitLab allowlist (its config query), the model list and agent roster (its shared pickers) and which chat slots are live (its slot list). All four paths are outside an installed app's API grant, and adoption refuses a widened grant, so the app answers them under its own prefix. `/gitlab-hosts` is the allowlist `/connect` already enforces; `/models` and `/agents` call the gateway's own handlers for the same request (gap 3); `/pipeline/live-slots` answers only for the keys the caller names. |
+| SEL caller of the `gh`/`glab`/`az` spawn audits: `core:issue-radar`, source `builtin-app` | `app:issue-radar`: `gh` rows are the gateway's (`issue_radar.gh_run`, source `app_context`, the matched command id as the resource); `glab` / `az` rows are `issue-radar.glab_run` / `issue-radar.az_run`, source `app` | The rows come from the public seams, which mint the caller from the app's name. `glab` now writes an `invoked` row before the spawn and refuses when it cannot (it wrote only best-effort outcome rows). |
+| (none) | `GET /gitlab-hosts`, `GET /models`, `GET /agents`, `GET /pipeline/live-slots` | The built-in page read four things from the dashboard itself: the GitLab allowlist (its config query), the model list and agent roster (its shared pickers) and which chat slots are live (its slot list). All four paths are outside an installed app's API grant, and adoption refuses a widened grant, so the app answers them under its own prefix. `/gitlab-hosts` is the allowlist `/connect` already enforces (the SDK's `gitlab_hosts`); `/models` and `/agents` are `ctx.model_list` / `ctx.agent_roster`, the gateway's own answer to the same request; `/pipeline/live-slots` answers through `ctx.chat_slots.get` for this app's own slot keys and "unknown" (503) for any other key (gap 11). |
 | `iconUrl` / `heroImage*` as `/app-assets/issue-radar/*.svg`, `screenshots` `/app-assets/…` (`app.json:62-71`) | `iconPath` / `heroImage*` / `screenshots` as repo-relative PNGs under `assets/` | A registry app's art is repo-relative, and the catalog's publish step refuses SVG for a non-builtin source. The PNGs were rendered from the built-in SVGs (kept beside them): the icon at 512×512 on an opaque tile with `--ico-a` / `--ico-b` resolved to fixed colours, the heroes at 1200×675 and the detail heroes at 1200×288. |
 | `ui.pages` `[{"route": "/issue-radar", "label": "Issue Radar", "icon": "Radar"}]`, page compiled into the dashboard | `ui.entry: "dist/index.mjs"` (a committed ESM bundle built from `ui/src/`), `ui.pages` `[{"route": "/apps/issue-radar", "label": "Issue Radar"}]`, no `icon` | An installed app ships its page as a bundle AppHost loads. The legacy route and the `Radar` glyph of an adopted record come from Kiro Crew's adoption pin, never from this manifest. |
 | App Store copy keys in the dashboard catalogs (`website/src/components/appstore/appManifest.ts:238-255`) | `l10n` block in `app.json` for the 11 non-English locales | The listing copy travels with the app. It is the `apps.issueRadar.manifest` subtree of `ui/i18n/<locale>.json`, kept equal by a test. |
@@ -111,43 +124,44 @@ change here.
 
 ## Private Kiro Crew imports and the seam each needs
 
-Nothing in `backend/` has an `import kiro_crew` statement. `backend/_host.py`
-resolves every host name through `importlib` at call time (`_HostFunction`,
-`_HostModule`), from the `HOST_SURFACE` table that `tests/test_no_host_imports.py`
-pins; a missing one raises `HostCapabilityMissing` (the operation is refused,
-never run some other way), and `register_routes` names it in `ctx.health`
-(`_host.capability_issues`). Exception types and constants are resolved once,
-with a stand-in that never matches or the host's current value.
+Nothing in `backend/` has an `import kiro_crew` statement, and only
+`backend/_host.py` names a host module: the backend SDK
+(`kiro_crew.apps.backend_sdk`), looked up by name. Every other reach is a seam on the
+App Kit context (`ctx`) the hooks are handed, bound by `register_routes`. Below the
+required App Kit level (`_host.REQUIRED_SDK_LEVEL`, 47) or without a seam or SDK name,
+the operation that needs it is refused (`HostCapabilityMissing`, or the caller's own
+refusal), never run some other way, and `register_routes` names the gap in
+`ctx.health` (`_host.capability_issues`). `tests/test_no_host_imports.py` pins it.
 
-| Built-in import | Where (built-in) | Seam it needs | Without it |
+| Built-in import | Where (built-in) | Public seam it goes through now | Without it |
 |---|---|---|---|
-| `kiro_crew.github_runner` (`run_gh`, `resolve_gh`, `gh_env`, `parse_github_repo_url`, `RepoUrlError`, `apply_session_bus_address`) | `github_client.py:23`, `github_transport.py:10`, `errors.py:25`, `azure_client_cli.py:20`, `gitlab_client.py:58` | A provider-CLI spawn seam: resolve a trusted vendor CLI, run it with a minimal env and an audit-or-deny SEL write | Every GitHub read and write is refused |
-| `kiro_crew.sel.sel` (the critical spawn audit) | `azure_client_cli.py:21`, `gitlab_client.py:59` | A fail-closed audit (`ctx.audit` is best-effort by design) | The `glab` / `az` spawn is refused unaudited |
-| `kiro_crew.apps.registry.minimal_env` | `azure_client_cli.py:19`, `gitlab_client.py:56` | The same spawn seam | GitLab and Azure DevOps calls are refused |
-| `kiro_crew.dashboard.handlers.source_providers._validate_provider_executable`, `provider_executable_candidates` | `azure_client_cli.py:210`, `gitlab_client.py:176` | The same spawn seam | `glab` / `az` are not resolved |
-| `kiro_crew.security.redact_local_paths` | `errors.py:26` | A local-path pass on `ctx.scrub` | CLI stderr is masked whole |
-| `kiro_crew.platform_compat` (`IS_WINDOWS`, locks, links, replace retries) | `store.py:209`, `store_*.py:14-16`, `crew_store_records.py:22`, `crew_store_unit_order.py:15` | A public portable-file SDK | File work is refused |
-| `kiro_crew.atomic_write` (`atomic_write`, `read_json_or`, `read_bytes_with_retry`, the pinned-parent replace) | `crew_runtime.py:56`, `crew_store*.py`, `store*.py` | A public atomic-file SDK | Writes are refused (no unsafe fallback) |
-| `kiro_crew.config.loader.KiroCrewConfig` | `gitlab_client.py:57`, `http_routes/ai.py:21`, `routes.py:88` | A read-only config view (`dashboard.gitlab_hosts`, `dashboard.language`) | The GitLab allowlist reads empty (no self-managed host), the AI language falls back to the browser's |
-| `kiro_crew.context.ui_language_tag`, `normalize_ui_language_tag` | `http_routes/ai.py:22` | The same config view | As above |
-| `kiro_crew.llm_helpers.stream_and_collect`, `ToolApprovalPolicy`, `parse_llm_json`; `kiro_crew.shared_crew.admission_gate.actor_budget`, `turn_gate.run_admitted_or_raise`; `kiro_crew.dashboard.request_priority.owner_start_priority` | `http_routes/ai.py:223-234`, `:280`, `recommendations.py:209`, `tagging.py:150` | A one-shot model call seam with the host's admission and priority | AI summaries, label recommendations and tagging answer an error |
+| `kiro_crew.github_runner` (`run_gh`, `resolve_gh`, `gh_env`, `parse_github_repo_url`, `RepoUrlError`, `apply_session_bus_address`) | `github_client.py:23`, `github_transport.py:10`, `errors.py:25`, `azure_client_cli.py:20`, `gitlab_client.py:58` | `ctx.github_cli` (level 32) for `gh`; the SDK's `apply_session_bus_address` (level 47) for `glab` / `az`; the URL parser and `RepoUrlError` restated (`github_repo_url.py`, `errors.py`) | Every GitHub read and write is refused; `glab` / `az` refuse to spawn |
+| `kiro_crew.sel.sel` (the critical spawn audit) | `azure_client_cli.py:21`, `gitlab_client.py:59` | `ctx.audit.record_or_raise` (level 17, `_host.audit_or_raise`) | The `glab` / `az` spawn is refused unaudited |
+| `kiro_crew.apps.registry.minimal_env` | `azure_client_cli.py:19`, `gitlab_client.py:56` | The SDK's `minimal_env` (level 17) | GitLab and Azure DevOps calls are refused |
+| `kiro_crew.dashboard.handlers.source_providers._validate_provider_executable`, `provider_executable_candidates` | `azure_client_cli.py:210`, `gitlab_client.py:176` | The SDK's `vetted_executable` (level 46, `None` refuses) and `provider_executable_candidates` (level 47) | `glab` / `az` are not resolved (`ProviderCliError`) |
+| `kiro_crew.security.redact_local_paths` | `errors.py:26` | The SDK's `redact_local_paths` (level 21) | CLI stderr is masked whole |
+| `kiro_crew.platform_compat` (`IS_WINDOWS`, locks, links, replace retries) | `store.py:209`, `store_*.py:14-16`, `crew_store_records.py:22`, `crew_store_unit_order.py:15` | The SDK's `file_lock`, `open_file_no_reparse`, `is_link_or_junction`, `first_linked_ancestor`, `IS_WINDOWS` (`_host.platform_compat`) | File work is refused |
+| `kiro_crew.atomic_write` (`atomic_write`, `read_json_or`, `read_bytes_with_retry`, the pinned-parent replace) | `crew_runtime.py:56`, `crew_store*.py`, `store*.py` | The SDK's `atomic_write`, `read_json_or`, `read_bytes_with_retry`, `pinned_parent_replace_supported` | Writes are refused (no unsafe fallback) |
+| `kiro_crew.config.loader.KiroCrewConfig` | `gitlab_client.py:57`, `http_routes/ai.py:21`, `routes.py:88` | The SDK's `gitlab_hosts` (level 22) and `ui_language` (level 26) | The GitLab allowlist reads empty (no self-managed host), the AI language falls back to the browser's |
+| `kiro_crew.context.ui_language_tag`, `normalize_ui_language_tag` | `http_routes/ai.py:22` | The SDK's `ui_language` and `normalize_ui_language_tag` (level 26) | No language directive and no hint (English prose) |
+| `kiro_crew.llm_helpers.stream_and_collect`, `ToolApprovalPolicy`, `parse_llm_json`; `kiro_crew.shared_crew.admission_gate.actor_budget`, `turn_gate.run_admitted_or_raise`; `kiro_crew.dashboard.request_priority.owner_start_priority` | `http_routes/ai.py:223-234`, `:280`, `recommendations.py:209`, `tagging.py:150` | `ctx.turns.run_oneshot(..., on_behalf_of=request)` (level 26, `permissions.agentTurns`); `parse_llm_json` restated (`llm_json.py`) | AI summaries, label recommendations and tagging answer an error |
 | `kiro_crew.config.paths.data_home`, `kiro_crew.constants.env_file_display` | `crew_store*.py`, `pipeline_fold.py:45` | A crew-log seam (below) and a read of the gateway's usage ledger | Crew writes and the pipeline's cost columns are refused |
 | `kiro_crew.crew_log` (`emit`, `projection`, `resolve.unit_for_session_key`, `schema.Entry`, `KIND_SESSION`, `store.CrewLog`, `log_exception_text`, `session_units_for_slot`) and the `RADAR_*` vocabularies of `crew_log.entry_types` | `crew_store_carry.py:17-20`, `:456`, `:477`, `:541`, `crew_store_ledger.py:15-17`, `:243-257`, `:370`, `crew_store_log.py:17-19`, `:172`, `:205`, `crew_store_records.py:24-35`, `:707`, `crew_routes.py:219` | An app-scoped crew-log seam (append and fold the app's own entry type) | The crew ledger is unavailable (the routes answer the built-in's `crew_log_unavailable` 409). The vocabularies fall back to the values core declares today (`tests/test_host_surface.py` pins them equal) |
 | `request.app["state"]` (`get_or_create_slot`, `get_slot`, `_slots`, `conversation_log`), `kiro_crew.dashboard.chat_runner._run_chat`, `chat_persistence.rehydrate_slot_from_history_async`, `chat_utils.slot_history_key`, `session_control.arm_model_switch_reset` / `model_switch_deferred` | `crew_runtime_session.py:17-19`, `:187-260`, `crew_model.py:47`, `crew_routes.py:222`, `:807`, `:861`, `:920` | An app-owned chat slot API (create, title, run a turn, switch its model) | Crews take no turn |
 | `kiro_crew.autonudge.get_instance`, `autonudge_service.model.*_FAILURE_REASON` | `crew_runtime_session.py:26`, `crew_runtime_supervision.py:20` | An AutoNudge loop API scoped to the app's own slots | Crews are not re-woken on their idle timer |
 | `kiro_crew.apps.teardown` (`register_slot_close_hook`, `register_slot_close_undo_hook`, the app-disable hook registry) | `crew_runtime_supervision.py:17-19` | Slot-close and app-disable hooks for an app | A dismissed crew tab is resurrected by the next sweep; a disable stops crews on the next 60 s sweep |
-| `kiro_crew.apps.manager.is_app_enabled`, `app_lifecycle_lock` | `routes.py:87`, `pipeline_routes.py:25`, `crew_runtime_supervision.py:18`, `ci_watch.py:48` | An "is this app enabled" read and a lifecycle lock on the context | Routes answer 403, crews stand down, CI watch skips |
+| `kiro_crew.apps.manager.is_app_enabled`, `app_lifecycle_lock` | `routes.py:87`, `pipeline_routes.py:25`, `crew_runtime_supervision.py:18`, `ci_watch.py:48` | `ctx.lifecycle.is_enabled()` and `ctx.lifecycle.admit()` (`_host.is_app_enabled`, `_host.admitted`) | Routes answer 403, crews stand down, CI watch pushes nothing |
 | `kiro_crew.apps.worker_auto_approve.WorkerAutoApprove` (the wheel's; the snapshot imported `kiro_crew.safety_override`) | `crew_runtime_session.py:17` | `ctx.auto_approve` (merged, #32667): see the first section | Not a gap |
 | `kiro_crew.dashboard.chat_utils_slots.revoke_slot_trust` | `crew_runtime_supervision.py` (two stop paths, #30864) | (a revocation helper) | The slot's `_trust` flag alone is cleared |
 | `kiro_crew.dashboard.gateway_notice` (`GATEWAY_NOTICE_CREW_TURN_NO_PERMIT`, `gateway_notice_meta`) | `crew_runtime_session.py` (#26497) | (a localization token on a status row) | The no-permit card keeps its English text |
 | `kiro_crew.crew_log.projection_radar.RADAR_TEXT_LIMIT` | `crew_answer_store.py` (#21541) | (a constant) | The value core declares today (`tests/test_host_surface.py`) |
 | `kiro_crew.session_ledger_control._causal_units` | `crew_store_log.py` (#33830) | The same crew-log seam (its unit order) | The earlier order: every unrecorded unit folds first, so a reset's new session may refold the crew's ledger cold; the record folded is the same |
-| `kiro_crew.github_runner.PROVIDER_WINGET_ID` | `gitlab_client.py` (#34236) | (a constant) | The ids core declares today (`GitHub.cli`, `GLab.GLab`) |
-| `kiro_crew.dashboard.handlers.notifications_push`, `kiro_crew.notifications.bus.NotificationPayload` / `NotificationValidationError` | `ci_watch.py:49-50`, `watch.py` | A notification-push seam for an app's declared channels | New-issue and CI-failure notifications are not sent |
-| `kiro_crew.hooks`, `kiro_crew.memory.workspace_dir` | `pipeline_fold.py:42`, `:46` | A read of the gateway's hook audit and workspace for the pipeline fold | The pipeline dashboard answers 503 |
-| `kiro_crew.loop_lock.LoopBoundLock` | `routes.py:93` | (pure helper) | The probe coalescer cannot be built (the module fails to import; the host has had it since before 0.12) |
+| `kiro_crew.github_runner.PROVIDER_WINGET_ID` | `gitlab_client.py` (#34236) | Restated (`provider_cli.PROVIDER_WINGET_ID`) | Not a gap |
+| `kiro_crew.dashboard.handlers.notifications_push`, `kiro_crew.notifications.bus.NotificationPayload` / `NotificationValidationError` | `ci_watch.py:49-50`, `watch.py` | `POST /api/notifications/push` with `ctx.app_token()` over `ctx.gateway_origin()` (`gateway_rest.py`) | No token or origin: the note is dropped and logged |
+| `kiro_crew.hooks`, `kiro_crew.memory.workspace_dir`, `kiro_crew.config.paths.data_home` (the usage shards) | `pipeline_fold.py:42`, `:45-46` | The SDK's `read_bytes_nofollow` and `FileTooLargeError`; `ctx.data_dir / "pipeline"` (D10); `GET /api/usage/turns` with the app token | The pipeline dashboard answers 503 |
+| `kiro_crew.loop_lock.LoopBoundLock` | `routes.py:93` | Restated (`loop_lock.py`) | Not a gap |
 | `kiro_crew.validation.MODEL_PICKER_HIDDEN_MODEL_ID_RE` | `crew_store_records.py:35` | The model-id grammar on the context | No triage model id passes (a crew runs on its agent's model) |
-| `kiro_crew.dashboard.handlers.api_models`, `agent_catalog.api_agent_catalog` | (new: `routes._handle_models`, `_handle_agents`) | A model-list and agent-catalog read for apps | The crew editor's pickers answer 503 |
+| `kiro_crew.dashboard.handlers.api_models`, `agent_catalog.api_agent_catalog` | (new: `routes._handle_models`, `_handle_agents`) | `ctx.model_list(request)`, `ctx.agent_roster(request)` (level 26) | The crew editor's pickers answer 503 |
 | `kiro_crew._facade_mirror` | `azure_client.py:61`, `crew_runtime.py:51`, `crew_store.py:34`, `github_client.py:23`, `store.py:24` | (pure, stdlib-only) | Vendored as `backend/_facade_mirror.py` |
 
 ## Remaining gaps
@@ -183,9 +197,8 @@ with a stand-in that never matches or the host's current value.
    third-party execution gate (`apps/execution.py`, `is_builtin_app`). This copy's
    hooks load only when the operator trusts it; for an existing user, Kiro Crew's
    adoption writes that grant for this repository.
-3. **Dashboard reads through private handlers.** `/models` and `/agents` call the
-   gateway's own `api_models` / `api_agent_catalog` for the same request. A generic
-   SDK read for the model list and the agent roster would remove them.
+3. **Dashboard reads through private handlers.** Closed: `/models` and `/agents`
+   are `ctx.model_list` / `ctx.agent_roster` (App Kit level 26).
 4. **Investigate and Review open a draft, not a filed, titled, running session.**
    The built-in dispatched the dashboard's Redux thunks: it filed the session into
    a per-repo "Issue Radar - <repo>" folder, titled it, opened it in the repo's
@@ -219,6 +232,17 @@ with a stand-in that never matches or the host's current value.
     **author**: as for every first-party port (the catalog's publish step does not
     carry `l10n` yet; the `Radar` glyph and `/issue-radar` route come only from
     the adoption pin; `"author": "kirocrew"` is stated on the catalog row).
+11. **The pipeline's session costs and liveness.** Owner ruling D10 gives the app no
+    path into the data home: the scheduled jobs write the trail and the dispatch
+    queue into this app's data directory, and the per-turn cost comes from
+    `GET /api/usage/turns`, which answers only rows stamped with this app. The
+    gh-autofix sessions are not this app's, so their turns read as zero (the cost
+    columns are empty), the read reaches back at most the route's 90 days, and the
+    per-turn agent, surface, phase and stop reason the shard rows carried are not in
+    the route's rows. `/pipeline/live-slots` can vouch only for this app's own slot
+    keys (`ctx.chat_slots.get`), so a gh-autofix session's chat link shows as
+    "unknown". A usage and liveness read the operator grants an app over another
+    program's sessions would close this.
 
 ## UI
 
@@ -265,7 +289,12 @@ collaborators as the built-in's did.
 | Issue Radar cases of `test/test_github_runner.py`, `test_link_screen_hold_pin.py`, `test_read_json_or_signal.py`, `test_owner_only_files.py`, `test_crew_log_routes_dispatch_fence.py`, `test_slot_close_nudge_race.py`, `test_provider_cli_invoked_name.py` | `tests/test_ported_core_cases.py` | The core cases stay in Kiro Crew. `test_mcp_apps_tool_gate.py` and the ratchet tables pin core's own tables and stay there (gap 1). |
 | `src/.../issue_radar/tests/test_auto_approve_seam.py` | `tests/test_auto_approve_seam.py` | Over `ctx.auto_approve` (`_host.worker_grants`): the declaration, no `SafetyOverride` reach, the scope key, the fail-closed handle without a seam, and the host's real seam. |
 | `src/.../issue_radar/tests/test_core_parity.py`, `test_config_lock_owner_only.py`, `test/test_issue_radar_crew_close_race.py`, `test_issue_radar_glab_invoked_name.py`, `test_issue_radar_read_signals_degrade.py` (#30101 moved them out of core test files) | `tests/test_ported_core_cases.py` | Already there from the snapshot's core files; the core-held tool gate's app-id pin is added. |
-| (none) | `tests/test_no_host_imports.py`, `test_host_surface.py`, `test_app_hooks.py`, `test_manifest_contract.py` | The host surface pinned, the seams' fail-closed fallbacks, the hook contract and the added reads, the manifest and the bundle. |
+| (none) | `tests/test_no_host_imports.py`, `test_host_surface.py`, `test_app_hooks.py`, `test_manifest_contract.py` | The host surface pinned, the seams' fail-closed fallbacks, the hook contract and the added reads, the manifest and the bundle (the built-in's notification channels kept, `new-issues` named as the one added). |
+| `src/.../issue_radar/tests/test_github_cli_catalog.py` (#45506, #45646) | `tests/test_github_cli_catalog.py` | Every argv the GitHub readers and writers build matches a command `app.json`'s `githubCli` declares, with the gateway's own matcher, and every declared command is built. |
+| `src/.../issue_radar/tests/test_issue_radar_gh_bin.py` (the binary resolution) | `tests/test_github_cli_transport.py` | The gateway resolves `gh` now; the file pins what the app makes of each `ctx.github_cli` answer and that no seam refuses. |
+| `test_ci_watch.py`'s bus stand-in | The gateway's real `POST /api/notifications/push` handler on a loopback test server (`tests/test_ci_watch.py`), and `tests/test_gateway_rest.py` against the real `GET /api/usage/turns` | The push and the usage read go over HTTP with the app's token. |
+| `test_issue_radar_pipeline_*.py` usage-shard fixtures | `usage=` rows shaped as the usage route answers them, and the route's own refusals | D10 (gap 11). |
+| The AI tests' `state.sessions` + `llm_helpers.stream_and_collect` stand-ins | A bound context whose `ctx.turns.run_oneshot` records the call (`issue_radar_routes_ai_coverage_helpers._stream`) | The session's teardown, tool rejection and admission are the seam's contract (Kiro Crew `agent_turn_sdk`). |
 | `website/src/apps/issue-radar/**/*.test.*` (28), `website/src/test/IssueRadar*` / `issueRadar*` (51) and eleven others | `ui/tests/app/`, `ui/tests/ext/` | Run by vitest in the dashboard's own environment (happy-dom, UTC) with a stand-in host SDK (`ui/tests/stubs/`) whose components are restated from the dashboard's source, so the suites see the markup they were written against. Imports point at `ui/src/`; `renderWithProviders`, `MemoryRouter`, `readSource` and the `i18n/all` loader are test helpers; the dev-only `en-XA` pseudolocale is a test fixture. |
 | `agentSessionConcludedNoRerun`, `agentSessionResumeMissingSlot`, `agentSessionFolderResolve`, `agentSessionSeedReceipt`, `IssueRadarSessionTitle` | `ui/tests/ext/agentSessionLauncher.test.ts` | They drove the dashboard's Redux slot flow (gap 4). Every rule of theirs this copy still owns is a case there: probe before resume, a failed probe is an error, decline a concluded item (an unknown status too, an absent one not), re-read first, a failed re-read surfaces, reattach a replacement, `force` starts over, the verdict is never cleared, the merge-request namespace. The `isMissingSlotError`, folder, title, seed-receipt and Auto Improvement cases test dashboard code and stay in Kiro Crew. |
 | `ItemSessionsTable.test.tsx`, `CrewEditor.agentRoster.test.tsx`, `IssueRadarConnectFlow.test.tsx`, `IssueRadarGitLabGroups.test.tsx`, `RadioChipGroup.test.tsx`, `issueRadarPolling.test.tsx` | Same files | Mock this app's routes (`liveSlots`, `agents`, `gitlabHosts`) instead of the dashboard's client; the error hand-off is the stub host's navigation; the revert guard lists this app's one converted file; the host's cache-retention constant is pinned locally. |
@@ -308,6 +337,9 @@ the imports differ:
 | #32503 | every bad-body 400 carries a code: `invalid_json` for a body that does not parse, `body_not_object` for one that is not an object (`http_routes/*`, `routes.py`; `tests/test_issue_radar_bad_body_codes.py`) |
 | #37301 | the generic noun crew in each catalog's own script in bn, ja, ko, zh-CN and ru (the pipeline dashboard's strings) |
 | #37262, #36562, #31863, #36062 | test-only: an error notice found by its alert role, two wake tests check what was woken, synthetic credentials from the host's `kiro_crew.testing.synthetic_credentials`, the Bot chat's model-pick writer on the pick-generation list |
+| #37408 | test-only: credentials planted from `synthetic_credentials.github_classic` (the rule table checks the checksum, so a hand-made `ghp_` literal is no longer recognised) in `test_azure.py`, `test_issue_radar_http_routes_contracts.py`, `test_issue_radar_pipeline_fold.py`, `test_issue_radar_tagging.py`, `test_host_surface.py`; the test floor publishes redaction ON, as Kiro Crew's does |
+| #38050, #38035, #38044, #38043 | test-only: store and settings roots from pytest's `tmp_path` instead of `tempfile` (`test_cache_non_utf8`, `test_ci_watch`, `test_gitlab`, `test_lock_no_truncate`, `test_pulls`, `test_store_non_object_cache`, `test_investigation`, `test_issue_detail`, `test_members`, `test_pr_actions`, `test_store_settings`, `test_write_and_ai`, `test_issue_radar_gitlab_blocker_count`, `test_issue_radar_list_probe`, `test_issue_radar_recent_repos`, `test_issue_radar_ref_summary`, `test_issue_radar_tagging`, `test_issue_radar_tagging_queue`, `test_issue_radar_deps`) |
+| #45506, #45646 | `permissions.githubCli` and `tests/test_github_cli_catalog.py` (the commands the gateway runs for the app, and the host it was checked for) |
 
 The core-only test `test/test_gitlab_merge_request_comment_wake.py` (core's
 monitoring provider) and the dashboard-structure test `issueRadarBoundary.test.ts`
