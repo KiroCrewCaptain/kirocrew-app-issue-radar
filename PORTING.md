@@ -13,11 +13,12 @@ grant through that seam, and so does this copy:
 - `app.json` declares `"workerAutoApprove": true`, as the wheel built-in's does
   (`tests/test_manifest_contract.py` compares the two).
 - `backend/_host.py` `worker_grants()` is the crew modules' handle: `hold`,
-  `release`, `release_slot`, `scope` and `source`, each forwarded to the
+  `holds`, `release`, `release_slot`, `scope` and `source`, each forwarded to the
   `ctx.auto_approve` of the context `register_routes` / `on_startup` bound. The
-  crew code (`crew_runtime_session.py`, `crew_runtime_supervision.py`) is the
-  wheel's own, byte for byte apart from its imports: the same TTL, slide, re-mint
-  and revocation paths, the same scope keys (`app:issue-radar:grant:crew-<id>:autoapprove`).
+  crew code (`crew_runtime_session.py`, `crew_runtime_supervision.py`) keeps the
+  wheel's TTL, slide, re-mint and revocation paths and the same scope keys
+  (`app:issue-radar:grant:crew-<id>:autoapprove`); whether a slot holds its grant
+  is `holds`, never a read of the slot.
 - The seam decides every grant: the live declaration, the owner's approval and
   `enabled`, the app's own slots and scope keys only, the approval-mode ceiling, a
   fail-closed SEL audit, the 24 h cap, and every grant ended when the app is
@@ -28,6 +29,98 @@ grant through that seam, and so does this copy:
   prompt. A revocation still takes a grant off the slot.
 - Nothing in `backend/` names the host's `SafetyOverride`
   (`tests/test_auto_approve_seam.py`, which also drives the host's real seam).
+
+## The crews on public seams (App Kit level 47)
+
+The crews (their chat slots and turns, their AutoNudge loops, trust, model
+switching, close hooks and the crew ledger) reach Kiro Crew only through
+`ctx.chat_slots` (`permissions.chatSlots`) and `ctx.auto_approve`, read through
+`backend/crew_slots.py` and `_host.worker_grants()`. Nothing reads a slot's or the
+dashboard state's private attributes (`tests/test_no_host_imports.py`).
+
+| Built-in | Here |
+|---|---|
+| `state.get_or_create_slot(name=crew-<id>, agent=, workspace=, model=, app=)`, `rehydrate_slot_from_history_async` | `ctx.chat_slots.get`, then `restore(state, key, adopt_closed=True)`, then `open(state, key, agent=, workspace=, model=)`; the seam judges the agent as the new-chat route does |
+| `slot.title` / `slot._titled` / `conversation_log.set_title` / `push_slot_title` | `set_title` (stored redacted, pushed, persisted with the slot's save) |
+| `slot.enqueue_or_run_prompt(prompt, _capped_run_chat, state)`, `state.run_background_turn`, `_run_chat(..., _turn_actor="crew")`, the app's own no-permit card | `send(state, slot, prompt, user_origin=False, on_consumed=, on_irreversibly_consumed=)`, under the background-turn cap and the guarded start, which writes the no-permit card itself |
+| `slot._queue` scan for a retry carrying the turn's callbacks | `status(state, key)["retry_queued"]` |
+| `autonudge.get_instance()`: `get_by_slot`, `list_all`, `add`, `update(active=)`, `update(message=)`, `remove(precondition=)` | `nudges(state)` (`get_by_slot`, `list_all`, `update(active=)`, `remove_on_slot(only_loop_id=)`), `arm_nudge(state, slot, message=, idle_secs=, max_cycles=0, stop_sentinel_path=)`, `nudge_stop_reasons()` |
+| `autonudge_service.model.CONSECUTIVE_FAILURE_REASON`, `SESSION_START_FAILURE_REASON` | `nudge_stop_reasons()["consecutive_failures"]`, `["session_start_failures"]` |
+| `apps.teardown.register_slot_close_hook` / `register_slot_close_undo_hook` | `set_close_hooks(on_closed, on_undone)` |
+| `apps.teardown.register_app_disable_hook` | the app's own `on_shutdown`: `crew_routes` appends `crew_runtime.on_app_shutdown` to the cleanup callbacks, ahead of the watcher's |
+| `slot._trust` reads, `chat_utils_slots.revoke_slot_trust` | `revoke_trust(state, slot)` (only removes; answers whether it held) |
+| `slot._trust_scope` reads | `worker_grants().holds(slot, name)` |
+| `state._slots` walk | `slots(state)` (this app's own live slots) |
+| `slot.model =`, `_model_pick_gen += 1`, `session_control.arm_model_switch_reset` / `model_switch_deferred`, `_pending_model_pick` | `set_model(state, slot, model)`: `""` once set, else the reason it waits |
+| `slot._model_pick_gen`, `_model_runtime_pick_gen`, `slot.model_withheld`, `slot.model` | `status` fields `model_pick_generation`, `model_pick_by_runtime`, `model_withheld`, `model`, named once in `crew_slots.STATUS_FIELDS` |
+| `slot.messages` (the brief's presence check) | `transcript(state, key)` |
+| `crew_log.emit.on_radar_recorded`, `flush`, `dropped_writes`, `overflow_writes`, `radar_entry_fits`, the read-back by content | `append_log_entry(state, key, "recorded", data)`: one `app:issue-radar/recorded` entry signed `app:issue-radar`, answered by the writer's own completion |
+| `crew_log.projection` (`fold_slot_warm`, `advance`, `open_session_log`, `KNOWN_TYPES`), `projection_radar` | `read_log(state, key, since=cursor, legacy=True)` folded by the app (`backend/crew_ledger_fold.py`, the `radar` fold ported), one fold per crew slot in memory, continued from the cursor and refolded on `restarted` |
+| `crew_log.entry_types.RADAR_*`, `projection_radar.RADAR_TEXT_LIMIT` | `backend/crew_vocab.py`, the same values |
+| `crew_log.resolve.unit_for_session_key` (the route resolving the live unit) | the seam resolves the live unit itself |
+| `crew_log.store.session_units_for_slot`, `session_ledger_control._causal_units`, `crew_store_unit_order.py` (the unit-order file and its no-follow holds) | gone: `read_log` orders units by durable succession |
+| `CrewLog.exists`, `emit.enabled` (the write's precondition) | a write needs the crew's live slot; the seam answers `crew_log_unavailable` for the rest |
+| `_crew_id_in_use` listing the crew log's slots | the app's own crew records only (retired ones included) |
+| the threading write lock and `RESKIP_LOCK` | `asyncio` locks per crew and for a re-skip, held across the fold, the refusals and the append |
+
+The crew store's ledger functions (`read_ledger`, `list_work_items`, `read_skips`,
+`commit_work_progress`, `record_crew_checkpoint`, `fold_fabric`, ...) are coroutines
+now and take the dashboard state (`state=`, else the bound context's).
+
+The seam's refusals map onto the routes' existing codes: `crew_log_unavailable` (and
+a slot the seam refuses) to 409 `crew_log_unavailable`, `entry_too_large` to 413
+`ledger_entry_too_large`, and `rate_limited` (with `Retry-After`), `not_recorded`,
+`crew_log_unreadable` and an append not landed to 503 `ledger_not_recorded`. Every one
+fails closed: nothing is recorded and the same body may be sent again.
+
+### What a person would notice
+
+- **Turns are recorded with the actor `app`**, not `crew` (the seam's one actor for
+  an app's turns, so admission charges the automation budget).
+- **A crew turn that never got a background-turn permit shows the gateway's own
+  failure card** (the guarded start writes it), not the crew's own wording.
+- **A crew's loop is bounded by the owner's runtime ceiling** (`monitoring.max_runtime_secs`):
+  `arm_nudge` bounds every app loop even with `max_cycles=0`. When a loop reaches it,
+  the watchdog arms a fresh one on its next pass (at most a poll interval later), so
+  an enabled crew keeps its clock; a loop the seam stopped for any other reason but
+  the two failure stand-downs (a pause, a restart, the app's disable) is armed afresh
+  too, rather than revived.
+- **The idle-timer message is no longer refreshed on every wake**: the seam has no
+  message update, and a re-arm starts the loop's failure count over. A wake re-arms
+  only to drop a brief the session already holds, and a crew edit of its Additional
+  prompt or merge rule re-arms a running loop. An idle turn's snapshot can be older
+  than the last wake; the crew reads its ledger at the top of every turn.
+- **New crews are born under `issue-radar-<id>`.** A crew the built-in created keeps
+  its `crew-<id>` slot and conversation, reached only while Kiro Crew's pin row for
+  this app carries `legacySlotKeyPrefixes: ["crew-"]`. Such a crew whose
+  conversation is gone (never ran, or deleted) cannot be opened again under its key:
+  the seam mints no slot under a legacy prefix.
+- **Sessions from before the move keep their ledger**: the built-in's
+  `radar/recorded` entries are read back with `legacy=True` (Kiro Crew's pin row
+  `legacyLogEntryTypes: ["radar/recorded"]`) and folded beside the app's own entries
+  in log order. Without that row they are not read and such a crew's record starts
+  empty (the pre-projection files still carry over on its first write).
+- **A crew slot restored after idle cleanup keeps its conversation** (`adopt_closed`):
+  the app owns the slot's lifecycle, and idle cleanup closes such a slot on idleness
+  alone.
+- **A write is either recorded or refused**: the old "queued, not yet durable" answer
+  (`durable: false`) is gone, since the append answers from its own completion; an
+  append the writer did not start in time is abandoned and answered 503. The app's
+  appends share one byte budget across its slots (1 MiB burst, 16 KiB/s), so a large
+  pre-projection carry can take more than one write to finish.
+- **Stopping the app stops the crews on every shutdown**, a gateway exit and an
+  update included, not only a disable; the watchdog re-establishes the grants and
+  the loops after the app starts again.
+- **A triage model the model picker refuses for the crew's harness** counts as
+  withheld (the crew page names it, every turn runs on the work model), as a
+  backend's verdict does.
+- **A stood-down loop is removed pinned to its id** (`remove_on_slot(only_loop_id=)`),
+  not under the service's lock with a stood-down precondition: a loop a person
+  resumed by hand in the instant between the check and the removal can be removed.
+- **A crew that never ran reads as the empty record**; the seam refuses a read with no
+  conversation saved under the key (one isolation denial row), and the app remembers
+  that until the slot is live, so a crew page open does not write a row per read.
+
 
 ---
 
@@ -179,10 +272,11 @@ refusal), never run some other way, and `register_routes` names the gap in
    Two things still need core: the `agentTools` reader lists only a first-party
    app's block, read from the shipped wheel manifest (`apps/app_agent_tools.py`),
    so an adopted record's own `app.json` lists nothing until core reads an adopted
-   copy's block; and the crew-log entry type and its fold
-   (`crew_log/entry_types_ledgers.py`, `crew_log/projection_radar.py`,
-   `projection.py`, `projection_registry.py`, `crew_log/schema.py`) are core's,
-   with no app-declared fold seam yet. Also still in core: the `core:issue-radar`
+   copy's block; and the core `radar/recorded` entry type and `radar` fold
+   (`crew_log/entry_types_ledgers.py`, `crew_log/projection_radar.py`) stay until
+   the wheel copy goes: this app writes its own `app:issue-radar/recorded` entry
+   and folds it itself, and reads the old type back through the pin row's
+   `legacyLogEntryTypes`. Also still in core: the `core:issue-radar`
    caller namespace in `github_runner.py`, rows in `security_posture*.py`,
    `data/mcp_tool_titles.json`, the dashboard catalogs,
    `website/src/apps/builtinRegistry.ts`, `appManifest.ts`, the module spec
@@ -327,6 +421,8 @@ the imports differ:
 | #28668 | dismissed GitHub reviews are left out of the PR AI summary |
 | #28286 | a review verb the provider cannot record is refused with 400 |
 | #28199 | a bulk approve row keeps its real head-read error |
+| #37394 | `crew_store_records.py`'s settings comment names `_validated_text_setting` |
+| #38050 | `tests/test_crew_store_non_utf8.py` takes pytest's `tmp_path` for the store root |
 | #33830 | a reset's unrecorded unit is listed last on the crew ledger read (`_host.causal_units`) |
 | #34236 | `glab` on Windows is offered through winget (`_host.PROVIDER_WINGET_ID`) |
 | #33132, #33667 | the Investigate and Review buttons and the remaining action buttons keep focus while busy (the host's `Btn` `busy`) |
