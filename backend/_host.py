@@ -60,18 +60,18 @@ APP_NAME = "issue-radar"
 #: The public backend SDK package, the one host module this app names.
 SDK = "kiro_crew.apps.backend_sdk"
 
-#: The App Kit seam level that publishes every host name this app relies on. Level 47
-#: added the provider-CLI lookup and session-bus pin (``provider_executable_candidates``,
-#: ``apply_session_bus_address``), the model pick and queued-retry fields of
-#: ``ctx.chat_slots.status`` and the crew log's legacy entry read
-#: (``read_log(..., legacy=True)``); every other name used here is older
+#: The App Kit seam level that publishes every host name this app relies on. Level 53
+#: added the crew log's legacy entry read (``read_log(..., legacy=True)``), and level 52
+#: the provider-CLI lookup and session-bus pin (``provider_executable_candidates``,
+#: ``apply_session_bus_address``) and the model pick, withheld and queued-retry fields
+#: of ``ctx.chat_slots.status``; every other name used here is older
 #: (``ctx.chat_slots`` 7 to 37, ``ctx.github_cli`` 32, ``ctx.turns.run_oneshot`` with
 #: ``on_behalf_of`` 26, ``ctx.model_list``, ``ctx.agent_roster`` and ``ctx.data_home``
 #: 26, the SDK's ``read_prefix_nofollow`` and ``vetted_executable`` 46, its
 #: ``pinned_parent_replace_supported`` 27, its config views 26, ``read_json_or`` 22,
 #: ``read_bytes_with_retry`` and ``redact_local_paths`` 21, ``minimal_env`` and the
 #: audit's ``record_or_raise`` 17, and the rest of the SDK 7).
-REQUIRED_SDK_LEVEL = 47
+REQUIRED_SDK_LEVEL = 53
 
 
 # ── route records ───────────────────────────────────────────────────────────

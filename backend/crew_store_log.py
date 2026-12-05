@@ -188,7 +188,7 @@ def forget_folds() -> None:
 def entry_legacy_type(entry: Any) -> str:
     """The full core type a legacy entry carries, ``""`` for the app's own entry.
 
-    The one place the read's legacy field is named (App Kit level 47,
+    The one place the read's legacy field is named (App Kit level 53,
     ``SlotLogEntry.legacy_type``).
     """
     value = getattr(entry, "legacy_type", "")

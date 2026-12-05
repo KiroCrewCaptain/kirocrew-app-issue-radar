@@ -27,7 +27,7 @@ back to the work model included, until an edit changes the crew's ``model`` or
 ``triage_model``, or the person resumes switching from the crew page (a patch of
 ``model_held: false``). The two are told apart by the slot's pick generation, which
 every deliberate pick bumps (:data:`_written`), read from the slot's status
-(``ctx.chat_slots.status``, App Kit level 47), and the hold is kept on the crew
+(``ctx.chat_slots.status``, App Kit level 52), and the hold is kept on the crew
 record (``model_held``) so a restart keeps it too. The crew page names the held
 model, so the hold is never silent.
 

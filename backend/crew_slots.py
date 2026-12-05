@@ -9,7 +9,7 @@ one spelling:
   handle it takes (``_host.dashboard_state``);
 * :func:`live_slot` and :func:`status`, a live slot of this app's and its read-only
   status, never a private attribute of the slot;
-* the four status fields App Kit level 47 publishes for the model manager and the turn
+* the four status fields App Kit level 52 publishes for the model manager and the turn
   bookkeeping, read through :func:`status_field` alone (:data:`STATUS_FIELDS`), so a
   rename on the gateway side is one line here;
 * :func:`nudges`, :func:`stop_reasons` and :func:`track`.
@@ -37,7 +37,7 @@ SLOT_KEY_PREFIX = f"{_host.APP_NAME}-"
 #: ``legacySlotKeyPrefixes``), and never creates a new one under it.
 LEGACY_SLOT_KEY_PREFIX = "crew-"
 
-#: The status fields this app reads that App Kit level 47 added, by the name the crew
+#: The status fields this app reads that App Kit level 52 added, by the name the crew
 #: code uses -> the name ``ctx.chat_slots.status`` answers it under.
 #:
 #: * ``model_pick``: the slot's model pick generation (an int, or ``None``);
@@ -65,7 +65,7 @@ def require_chat_slots() -> Any:
     if seam is None:
         raise _host.HostCapabilityMissing(
             "this Kiro Crew does not offer ctx.chat_slots to issue-radar "
-            "(permissions.chatSlots, App Kit level 47 or later)"
+            "(permissions.chatSlots, App Kit level 53 or later)"
         )
     return seam
 

@@ -100,7 +100,7 @@ class _FakeSlot:
     consumer) reads. ``_trust`` is a person's interactive trust, which
     ``ctx.chat_slots.revoke_trust`` clears. The pick generation, the runtime flag, the
     withheld verdict and the queued retry are what the stand-in seam's ``status``
-    answers (App Kit level 47).
+    answers (App Kit level 52).
     """
 
     def __init__(

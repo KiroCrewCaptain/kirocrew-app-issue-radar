@@ -4,13 +4,13 @@
 own spawn (owner ruling D5), with every host control taken from the backend SDK:
 
 * **Lookup.** The candidates the gateway walks for its own provider CLIs
-  (``provider_executable_candidates``, level 47: the well-known install folders,
+  (``provider_executable_candidates``, level 52: the well-known install folders,
   then ``PATH`` unless the operator's strict mode is on), each judged by the
   gateway's provenance check (``vetted_executable``, level 46: ``None`` is a
   refusal). The first one accepted runs. An operator override path is judged the
   same way.
 * **Environment.** The SDK's ``minimal_env`` (level 17) plus the CLI's own
-  variables, then the session-bus pin (``apply_session_bus_address``, level 47), so
+  variables, then the session-bus pin (``apply_session_bus_address``, level 52), so
   the child neither inherits the gateway's secrets nor starts a bus and keyring
   daemon of its own.
 * **Audit-or-deny.** An ``invoked`` row is written through
@@ -88,7 +88,7 @@ def minimal_env(**extra: str) -> dict[str, str]:
 
 
 def pin_session_bus(env: dict[str, str], what: str) -> dict[str, str]:
-    """*env* with the session bus pinned (SDK, level 47); refused without the SDK name."""
+    """*env* with the session bus pinned (SDK, level 52); refused without the SDK name."""
     try:
         return _host.apply_session_bus_address(env)
     except _host.HostCapabilityMissing as exc:
