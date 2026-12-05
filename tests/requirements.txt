@@ -10,13 +10,13 @@
 # seams (tests/harness.py) and exercises the real collaborators behind them (the
 # gateway-run gh, the push and usage routes, the security event log, the grant
 # registry) the way the built-in's suite did. The backend imports none of it
-# (tests/test_no_host_imports.py). The pin must carry App Kit level 47
-# (backend/_host.py REQUIRED_SDK_LEVEL): until the level-47 seam PRs land on
-# kirodotdev/KiroCrew main it is the integration commit that carries them (main
-# a53c48f plus #47399 and both level-47 PRs); it moves to the merge commit then.
+# (tests/test_no_host_imports.py). The pin must carry App Kit level 53
+# (backend/_host.py REQUIRED_SDK_LEVEL): it is the kirodotdev/KiroCrew main commit
+# that carries both seams this app needs at the levels they landed at (#47396 at
+# level 52, #47398 at level 53).
 aiohttp==3.14.3
 pytest==9.0.3
 pytest-asyncio==0.21.2
 pytest-timeout==2.2.0
 pytest-xdist==3.5.0
-kirocrew @ https://codeload.github.com/bolichen97/KiroCrew/tar.gz/530e2b0fb0c72a99e758bdfa0ccb9d2d746ec498
+kirocrew @ https://github.com/kirodotdev/KiroCrew/archive/de5c2b3651c6d5c43b9810ac0b9400d19c2cc6b8.tar.gz
