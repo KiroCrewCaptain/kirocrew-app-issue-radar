@@ -39742,16 +39742,22 @@ function IssueDetail({ issue }) {
 		return out;
 	})();
 	const activityDesc = timeline.filter((ev) => ev.kind !== "cross-referenced").reverse();
+	const patchDetail = async (fields) => {
+		const dropped = queryClient.isFetching({ queryKey: detailKey }) > 0;
+		await queryClient.cancelQueries({ queryKey: detailKey });
+		queryClient.setQueryData(detailKey, (old) => old ? {
+			...old,
+			detail: {
+				...old.detail,
+				...fields
+			}
+		} : old);
+		if (dropped) queryClient.refetchQueries({ queryKey: detailKey });
+	};
 	const labelMutation = useMutation({
 		mutationFn: (vars) => issueRadarApi.applyLabels(active, issue.number, vars.add, vars.remove),
-		onSuccess: (res) => {
-			queryClient.setQueryData(detailKey, (old) => old ? {
-				...old,
-				detail: {
-					...old.detail,
-					labels: res.labels
-				}
-			} : old);
+		onSuccess: async (res) => {
+			await patchDetail({ labels: res.labels });
 			const names = res.labels.map((l) => l.name);
 			queryClient.setQueryData([
 				"issue-radar",
@@ -39787,15 +39793,11 @@ function IssueDetail({ issue }) {
 	};
 	const stateMutation = useMutation({
 		mutationFn: (vars) => issueRadarApi.setIssueState(active, issue.number, vars.state, vars.reason),
-		onSuccess: (res) => {
-			queryClient.setQueryData(detailKey, (old) => old ? {
-				...old,
-				detail: {
-					...old.detail,
-					state: res.state,
-					state_reason: res.state_reason
-				}
-			} : old);
+		onSuccess: async (res) => {
+			await patchDetail({
+				state: res.state,
+				state_reason: res.state_reason
+			});
 			for (const sf of ["open", "closed"]) queryClient.setQueryData([
 				"issue-radar",
 				"issues",
@@ -39812,14 +39814,8 @@ function IssueDetail({ issue }) {
 	});
 	const assigneesMutation = useMutation({
 		mutationFn: (next) => issueRadarApi.setIssueAssignees(active, issue.number, next, assignees),
-		onSuccess: (res) => {
-			queryClient.setQueryData(detailKey, (old) => old ? {
-				...old,
-				detail: {
-					...old.detail,
-					assignees: res.assignees
-				}
-			} : old);
+		onSuccess: async (res) => {
+			await patchDetail({ assignees: res.assignees });
 			for (const sf of ["open", "closed"]) queryClient.setQueryData([
 				"issue-radar",
 				"issues",
