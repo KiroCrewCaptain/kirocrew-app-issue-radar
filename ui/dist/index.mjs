@@ -39754,23 +39754,39 @@ function IssueDetail({ issue }) {
 		} : old);
 		if (dropped) queryClient.refetchQueries({ queryKey: detailKey });
 	};
+	const patchListRows = async (filters, fields, reread) => {
+		const listsKey = [
+			"issue-radar",
+			"issues",
+			scopeKey
+		];
+		const dropped = queryClient.getQueryCache().findAll({
+			queryKey: listsKey,
+			fetchStatus: "fetching"
+		});
+		await queryClient.cancelQueries({ queryKey: listsKey });
+		for (const sf of filters) queryClient.setQueryData([
+			"issue-radar",
+			"issues",
+			scopeKey,
+			sf
+		], (old) => old ? {
+			...old,
+			issues: old.issues.map((i) => i.number === issue.number ? {
+				...i,
+				...fields
+			} : i)
+		} : old);
+		if (reread) for (const q of dropped) queryClient.refetchQueries({
+			queryKey: q.queryKey,
+			exact: true
+		});
+	};
 	const labelMutation = useMutation({
 		mutationFn: (vars) => issueRadarApi.applyLabels(active, issue.number, vars.add, vars.remove),
 		onSuccess: async (res) => {
 			await patchDetail({ labels: res.labels });
-			const names = res.labels.map((l) => l.name);
-			queryClient.setQueryData([
-				"issue-radar",
-				"issues",
-				scopeKey,
-				stateFilter
-			], (old) => old ? {
-				...old,
-				issues: old.issues.map((i) => i.number === issue.number ? {
-					...i,
-					labels: names
-				} : i)
-			} : old);
+			await patchListRows([stateFilter], { labels: res.labels.map((l) => l.name) }, true);
 		}
 	});
 	const toggleLabel = (name) => {
@@ -39798,36 +39814,14 @@ function IssueDetail({ issue }) {
 				state: res.state,
 				state_reason: res.state_reason
 			});
-			for (const sf of ["open", "closed"]) queryClient.setQueryData([
-				"issue-radar",
-				"issues",
-				scopeKey,
-				sf
-			], (old) => old ? {
-				...old,
-				issues: old.issues.map((i) => i.number === issue.number ? {
-					...i,
-					state: res.state
-				} : i)
-			} : old);
+			await patchListRows(["open", "closed"], { state: res.state }, false);
 		}
 	});
 	const assigneesMutation = useMutation({
 		mutationFn: (next) => issueRadarApi.setIssueAssignees(active, issue.number, next, assignees),
 		onSuccess: async (res) => {
 			await patchDetail({ assignees: res.assignees });
-			for (const sf of ["open", "closed"]) queryClient.setQueryData([
-				"issue-radar",
-				"issues",
-				scopeKey,
-				sf
-			], (old) => old ? {
-				...old,
-				issues: old.issues.map((i) => i.number === issue.number ? {
-					...i,
-					assignees: res.assignees
-				} : i)
-			} : old);
+			await patchListRows(["open", "closed"], { assignees: res.assignees }, true);
 		},
 		onError: (err) => {
 			if (err instanceof AssigneesConflictError) {
