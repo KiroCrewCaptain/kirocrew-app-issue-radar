@@ -44,6 +44,7 @@ from kiro_crew.notifications.settings import ChannelSettings
 
 from backend import (
     _host,
+    azure_client,
     ci_watch,
     github_client,
     provider,
@@ -855,6 +856,186 @@ class TestCiRunsRoute(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(body["repos"]), ci_runs.CI_RUNS_MAX_REPOS)
         self.assertTrue(body["truncated"])
         self.assertEqual(runs.call_count, ci_runs.CI_RUNS_MAX_REPOS)
+
+
+_AZ_KEY = provider.key_from_parts("contoso/Widgets", "api", "azure", "dev.azure.com")
+_AZ_GUID = "11111111-2222-3333-4444-555555555555"
+
+
+class TestAzureFailureAlerts(_Base):
+    """Azure DevOps repos run through the same watch, with builds as runs."""
+
+    async def _az_cycle(self, pulls, runs_by_sha, truncated=()):
+        search = mock.Mock(return_value={"pulls": pulls, "truncated": list(truncated)})
+        runs = mock.Mock(side_effect=lambda o, r, sha, **kw: list(runs_by_sha.get(sha, [])))
+        with (
+            mock.patch.object(azure_client, "search_viewer_open_pull_heads", search),
+            mock.patch.object(azure_client, "list_pr_workflow_runs", runs),
+            mock.patch.object(github_client, "_gh_run") as gh_run,
+        ):
+            await ci_watch.poll_ci_failures([_AZ_KEY])
+        gh_run.assert_not_called()
+        return search, runs
+
+    def _pull(self, number: int, sha: str) -> dict[str, Any]:
+        return {
+            "owner": "contoso/Widgets",
+            "repo": "api",
+            "number": number,
+            "title": f"PR {number}",
+            "url": f"https://dev.azure.com/contoso/Widgets/_git/api/pullrequest/{number}",
+            "head_sha": sha,
+        }
+
+    async def test_azure_repo_is_opted_in(self) -> None:
+        self.assertTrue(ci_watch.opted_in({"notify_on_own_pr_ci_failure": True}, _AZ_KEY))
+
+    async def test_failed_build_on_own_pr_notifies_with_the_azure_host(self) -> None:
+        sha = "b" * 40
+        search, runs = await self._az_cycle(
+            [self._pull(9, sha)], {sha: [_run(31, "failure"), _run(32, "success")]}
+        )
+        self.assertEqual(search.call_args.kwargs, {"host": "dev.azure.com"})
+        self.assertEqual(search.call_args.args[0], [("contoso/Widgets", "api")])
+        self.assertEqual(runs.call_args.kwargs, {"host": "dev.azure.com"})
+        self.assertEqual(len(self.state.notes), 1)
+        self.assertIn("contoso/Widgets/api#9", self.state.notes[0]["title"])
+
+    async def test_a_github_search_failure_does_not_skip_azure_repos(self) -> None:
+        sha = "c" * 40
+        search = mock.Mock(return_value={"pulls": [self._pull(4, sha)], "truncated": []})
+        runs = mock.Mock(return_value=[_run(41, "failure")])
+        with (
+            mock.patch.object(
+                github_client,
+                "search_viewer_open_pull_heads",
+                side_effect=github_client.GhCliError("gh down"),
+            ),
+            mock.patch.object(azure_client, "search_viewer_open_pull_heads", search),
+            mock.patch.object(azure_client, "list_pr_workflow_runs", runs),
+        ):
+            await ci_watch.poll_ci_failures([_KEY, _AZ_KEY])
+        self.assertEqual(len(self.state.notes), 1)
+        self.assertIn("contoso/Widgets/api#4", self.state.notes[0]["title"])
+
+
+class TestAzureCiReads(unittest.TestCase):
+    """The Azure client returns the GitHub-shaped rows the route and watch read."""
+
+    def setUp(self) -> None:
+        azure_client._repo_id_cache.clear()
+        azure_client._identity_cache.clear()
+        self.addCleanup(azure_client._repo_id_cache.clear)
+        self.addCleanup(azure_client._identity_cache.clear)
+        azure_client._repo_id_cache[("contoso", "Widgets", "api")] = _AZ_GUID
+
+    def test_recent_builds_are_normalized(self) -> None:
+        builds = {
+            "value": [
+                {
+                    "id": 7,
+                    "status": "completed",
+                    "result": "failed",
+                    "definition": {"name": "api-ci"},
+                    "sourceBranch": "refs/pull/12/merge",
+                    "triggerInfo": {"pr.number": "12", "pr.sourceBranch": "refs/heads/feat/x"},
+                    "queueTime": "2026-01-01T00:00:00.1234567Z",
+                    "startTime": "2026-01-01T00:00:10.5Z",
+                    "finishTime": "2026-01-01T00:02:40.5Z",
+                    "_links": {"web": {"href": "https://dev.azure.com/contoso/Widgets/_build/results?buildId=7"}},
+                },
+                {"id": 8, "status": "inProgress", "sourceBranch": "refs/heads/main",
+                 "queueTime": "2026-01-01T00:05:00Z"},
+                {"id": "nope"},
+            ]
+        }
+        invoke = mock.Mock(return_value=builds)
+        with mock.patch.object(azure_client, "_az_invoke", invoke):
+            rows = azure_client.list_recent_workflow_runs(
+                "contoso/Widgets", "api", host="dev.azure.com"
+            )
+        query = invoke.call_args.kwargs["query"]
+        self.assertEqual(query["repositoryId"], _AZ_GUID)
+        self.assertEqual(query["$top"], azure_client.CI_RECENT_RUNS_PER_REPO)
+        self.assertEqual([r["id"] for r in rows], [7, 8])
+        first, second = rows
+        self.assertEqual((first["status"], first["conclusion"]), ("completed", "failure"))
+        self.assertEqual(first["name"], "api-ci")
+        self.assertEqual(first["branch"], "feat/x")
+        self.assertEqual(first["pull_requests"], [12])
+        self.assertEqual(first["duration_sec"], 150)
+        self.assertEqual((second["status"], second["conclusion"]), ("in_progress", None))
+        self.assertEqual(second["branch"], "main")
+        self.assertIsNone(second["duration_sec"])
+
+    def _pr(self, number: int, creator: str, sha: str | None) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "pullRequestId": number,
+            "status": "active",
+            "title": f"PR {number}",
+            "createdBy": {"id": creator, "uniqueName": "ada@contoso.com"},
+            "sourceRefName": "refs/heads/x",
+            "targetRefName": "refs/heads/main",
+        }
+        if sha:
+            row["lastMergeSourceCommit"] = {"commitId": sha}
+        return row
+
+    def test_own_pull_heads_filter_by_creator(self) -> None:
+        other = "99999999-2222-3333-4444-555555555555"
+        prs = {"value": [self._pr(1, _AZ_GUID, "a" * 40), self._pr(2, other, "b" * 40),
+                         self._pr(3, _AZ_GUID, None)]}
+        invoke = mock.Mock(return_value=prs)
+        with (
+            mock.patch.object(azure_client, "_az_invoke", invoke),
+            mock.patch.object(azure_client, "_current_identity", return_value={"id": _AZ_GUID}),
+        ):
+            found = azure_client.search_viewer_open_pull_heads(
+                [("contoso/Widgets", "api")], host="dev.azure.com"
+            )
+        self.assertEqual(invoke.call_args.kwargs["query"]["searchCriteria.creatorId"], _AZ_GUID)
+        self.assertEqual([p["number"] for p in found["pulls"]], [1])
+        self.assertEqual(found["pulls"][0]["owner"], "contoso/Widgets")
+        self.assertEqual(found["truncated"], [])
+
+    def test_a_full_page_of_own_pulls_is_reported_truncated(self) -> None:
+        prs = {"value": [self._pr(n, _AZ_GUID, "a" * 40)
+                         for n in range(azure_client.CI_OWN_PULLS_TOP)]}
+        with (
+            mock.patch.object(azure_client, "_az_invoke", return_value=prs),
+            mock.patch.object(azure_client, "_current_identity", return_value={"id": _AZ_GUID}),
+        ):
+            found = azure_client.search_viewer_open_pull_heads(
+                [("contoso/Widgets", "api")], host="dev.azure.com"
+            )
+        self.assertEqual(found["pulls"], [])
+        self.assertEqual(found["truncated"], [("contoso/Widgets", "api")])
+
+
+class TestCiRunsRouteAzure(unittest.IsolatedAsyncioTestCase):
+    async def test_azure_repos_are_listed_through_the_azure_client(self) -> None:
+        from backend.http_routes import ci_runs
+
+        repos = [
+            {"owner": "o", "repo": "r"},
+            {"owner": "contoso/Widgets", "repo": "api", "provider": "azure",
+             "host": "dev.azure.com"},
+        ]
+        az_runs = mock.Mock(return_value=[{"id": 5, "status": "completed",
+                                           "conclusion": "success"}])
+        with (
+            mock.patch.object(ci_runs.store, "list_connected_repos", return_value=repos),
+            mock.patch.object(ci_runs.store, "read_repo_settings", return_value={}),
+            mock.patch.object(ci_runs.github_client, "list_recent_workflow_runs",
+                              return_value=[]),
+            mock.patch.object(ci_runs.azure_client, "list_recent_workflow_runs", az_runs),
+        ):
+            resp = await ci_runs._handle_ci_runs(cast(web.Request, mock.Mock()))
+        body = json.loads(cast(bytes, resp.body))
+        rows = {r["provider"]: r for r in body["repos"]}
+        self.assertEqual(set(rows), {"github", "azure"})
+        self.assertEqual(rows["azure"]["runs"][0]["id"], 5)
+        self.assertEqual(az_runs.call_args.kwargs, {"host": "dev.azure.com"})
 
 
 if __name__ == "__main__":
