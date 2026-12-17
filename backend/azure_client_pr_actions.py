@@ -7,6 +7,9 @@ actions read, cancel and re-run. Callers reach every name here through
 
 from __future__ import annotations
 
+import re
+from datetime import datetime
+
 from .azure_client_cli import (
     _API_BUILD,
     _API_GIT,
@@ -18,6 +21,7 @@ from .azure_client_cli import (
     _identity_id,
     _obj,
     _split_owner,
+    _values,
 )
 from .azure_client_pulls import (
     _BUILD_FINISHED_STATUSES,
@@ -25,6 +29,8 @@ from .azure_client_pulls import (
     _MERGE_STRATEGY_NAMES,
     PR_MERGE_METHODS,
     _builds_for_sha,
+    _norm_pull,
+    _repo_id,
 )
 from .azure_client_work_items import _current_identity
 from .azure_client_writes import add_pr_comment
@@ -572,3 +578,205 @@ def rerun_workflow_run(
         "rerun": True,
         "failed_only": False,
     }
+
+
+# ── CI-runs reads (the CI runs dashboard and the own-PR failure watch) ────────
+#
+# Azure's counterparts of ``github_client_ci``: the same names and row shapes, so
+# the CI runs route and ``ci_watch`` dispatch on provider and keep one code path.
+# A pipeline BUILD stands in for a workflow run, as in ``list_pr_workflow_runs``.
+
+#: Builds read per repository for the CI runs dashboard (GitHub reads 20 runs).
+CI_RECENT_RUNS_PER_REPO = 20
+
+#: Own open PRs read per repository by the failure watch. A repository with more
+#: is reported as truncated rather than read partially, as on GitHub.
+CI_OWN_PULLS_TOP = 100
+
+#: Azure's in-flight build statuses, in the GitHub vocabulary the UI reads.
+_BUILD_STATUS_NAMES = {
+    "inprogress": "in_progress",
+    "notstarted": "queued",
+    "postponed": "queued",
+    "cancelling": "in_progress",
+}
+
+#: A PR build's source branch: ``refs/pull/<n>/merge``.
+_PR_MERGE_REF_RE = re.compile(r"^refs/pull/(\d{1,9})/merge$")
+
+_CI_NAME_MAX_CHARS = 300
+_CI_URL_MAX_CHARS = 500
+_CI_TOKEN_MAX_CHARS = 40
+
+
+def _bounded(value: object, limit: int) -> str | None:
+    return value[:limit] if isinstance(value, str) else None
+
+
+def _parse_azure_time(value: object) -> datetime | None:
+    """An Azure timestamp (``2026-12-17T15:04:05.1234567Z``) as an aware datetime."""
+    if not isinstance(value, str) or not value:
+        return None
+    text = value.strip().replace("Z", "+00:00")
+    # Azure writes up to seven fractional digits; fromisoformat accepts six.
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _build_pr_numbers(build: dict) -> list[int]:
+    """The PR a build ran for, from its trigger info or its merge ref."""
+    trigger = _obj(build.get("triggerInfo"))
+    raw = trigger.get("pr.number")
+    if isinstance(raw, str) and raw.isdigit():
+        return [int(raw)]
+    match = _PR_MERGE_REF_RE.match(str(build.get("sourceBranch") or ""))
+    return [int(match.group(1))] if match else []
+
+
+def _build_branch(build: dict) -> str | None:
+    """The branch a build ran on, or the PR's source branch for a PR build."""
+    trigger = _obj(build.get("triggerInfo"))
+    ref = str(trigger.get("pr.sourceBranch") or build.get("sourceBranch") or "")
+    if ref.startswith("refs/heads/"):
+        ref = ref[len("refs/heads/") :]
+    # A PR build without trigger info runs on the synthetic merge ref; the row's PR
+    # number already says which PR, and the ref is not a branch anyone pushed.
+    if _PR_MERGE_REF_RE.match(ref):
+        return None
+    return ref or None
+
+
+def _norm_recent_build(build: dict) -> dict | None:
+    """One build as a GitHub-shaped CI-runs row, or ``None`` when it has no id."""
+    build_id = build.get("id")
+    if isinstance(build_id, bool) or not isinstance(build_id, int) or build_id <= 0:
+        return None
+    status = str(build.get("status") or "").lower()
+    result = str(build.get("result") or "").lower()
+    finished = status in _BUILD_FINISHED_STATUSES
+    definition = _obj(build.get("definition"))
+    started_raw = build.get("startTime") or build.get("queueTime")
+    started = _parse_azure_time(started_raw)
+    ended = _parse_azure_time(build.get("finishTime") or build.get("lastChangedDate"))
+    duration = None
+    if build.get("startTime") and started is not None and ended is not None and ended >= started:
+        duration = int((ended - started).total_seconds())
+    return {
+        "id": build_id,
+        "name": _bounded(str(definition.get("name") or build.get("buildNumber") or "build"),
+                         _CI_NAME_MAX_CHARS),
+        "status": "completed" if finished else _BUILD_STATUS_NAMES.get(status, "queued"),
+        "conclusion": (_BUILD_CONCLUSIONS.get(result, result or None) if finished else None),
+        "url": _bounded(_obj(_obj(build.get("_links")).get("web")).get("href"), _CI_URL_MAX_CHARS),
+        "branch": _bounded(_build_branch(build), _CI_NAME_MAX_CHARS),
+        "pull_requests": _build_pr_numbers(build),
+        "created_at": _bounded(build.get("queueTime"), _CI_TOKEN_MAX_CHARS),
+        "started_at": _bounded(build.get("startTime"), _CI_TOKEN_MAX_CHARS),
+        "updated_at": _bounded(
+            build.get("finishTime") or build.get("lastChangedDate"), _CI_TOKEN_MAX_CHARS
+        ),
+        "duration_sec": duration,
+    }
+
+
+def list_recent_workflow_runs(
+    owner: str, repo: str, *, host: str = "", timeout: float = AZ_TIMEOUT_SEC
+) -> list[dict]:
+    """The repository's most recent pipeline builds, newest first.
+
+    One request of :data:`CI_RECENT_RUNS_PER_REPO` builds filtered to the
+    repository (``repositoryId`` + ``repositoryType=TfsGit``), in the row shape
+    ``github_client.list_recent_workflow_runs`` returns.
+    """
+    org, project = _split_owner(owner)
+    name = _check_repo(repo)
+    rows = _values(
+        _az_invoke(
+            org=org,
+            area="build",
+            resource="builds",
+            host=host,
+            timeout=timeout,
+            route={"project": project},
+            query={
+                "repositoryId": _repo_id(org, project, name, host=host, timeout=timeout),
+                "repositoryType": "TfsGit",
+                "$top": CI_RECENT_RUNS_PER_REPO,
+                "queryOrder": "queueTimeDescending",
+            },
+            api_version=_API_BUILD,
+        )
+    )
+    out = [row for row in (_norm_recent_build(b) for b in rows) if row is not None]
+    return out[:CI_RECENT_RUNS_PER_REPO]
+
+
+def search_viewer_open_pull_heads(
+    repos: list[tuple[str, str]], *, host: str = "", timeout: float = AZ_TIMEOUT_SEC
+) -> dict:
+    """The signed-in user's active PRs across ``repos``, with each head commit.
+
+    Same contract as ``github_client.search_viewer_open_pull_heads``:
+    ``{"pulls": [{owner, repo, number, title, url, head_sha}], "truncated": [...]}``.
+    One ``git/pullRequests`` read per repository, filtered server-side by
+    ``searchCriteria.creatorId`` (the session's identity GUID, resolved once per
+    organization). A repository that returns :data:`CI_OWN_PULLS_TOP` rows is
+    listed in ``truncated`` with none of its PRs, so a partial list is never
+    mistaken for the whole one. Raises :class:`ProviderCliError` when the identity
+    or a read fails.
+    """
+    pulls: list[dict] = []
+    truncated: list[tuple[str, str]] = []
+    creators: dict[str, str] = {}
+    for owner, repo in repos:
+        org, project = _split_owner(owner)
+        name = _check_repo(repo)
+        creator = creators.get(org)
+        if creator is None:
+            creator = str(_current_identity(org, host=host, timeout=timeout).get("id") or "")
+            if not _GUID_RE.match(creator):
+                raise ProviderCliError(f"could not resolve the signed-in identity on {org}")
+            creators[org] = creator
+        rows = _values(
+            _az_invoke(
+                org=org,
+                area="git",
+                resource="pullRequests",
+                host=host,
+                timeout=timeout,
+                route={"project": project, "repositoryId": name},
+                query={
+                    "searchCriteria.status": "active",
+                    "searchCriteria.creatorId": creator,
+                    "$top": CI_OWN_PULLS_TOP,
+                },
+                api_version=_API_GIT,
+            )
+        )
+        if len(rows) >= CI_OWN_PULLS_TOP:
+            truncated.append((owner, repo))
+            continue
+        for raw in rows:
+            # Dropped unless the server-side filter held: a teammate's PR must never
+            # reach the caller, whatever the search returned.
+            if _identity_id(_obj(raw.get("createdBy"))) != creator:
+                continue
+            row = _norm_pull(raw)
+            number, sha = row.get("number"), str(row.get("head_sha") or "")
+            if not isinstance(number, int) or not _SHA_RE.match(sha):
+                continue
+            pulls.append(
+                {
+                    "owner": owner,
+                    "repo": repo,
+                    "number": number,
+                    "title": str(row.get("title") or ""),
+                    "url": str(row.get("url") or ""),
+                    "head_sha": sha,
+                }
+            )
+    return {"pulls": pulls, "truncated": truncated}
