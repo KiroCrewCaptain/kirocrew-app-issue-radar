@@ -1777,3 +1777,126 @@ class TestWorkItemTimeline(AzureReadTestCase):
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()
+
+
+class TestOrgWorkItems(AzureReadTestCase):
+    """Organization-wide work items: one WIQL and one hydrate, both org-scoped."""
+
+    def _row(self, number, project, **fields):
+        base = {
+            "System.Title": f"Item {number}",
+            "System.State": "Active",
+            "System.WorkItemType": "Bug",
+            "System.TeamProject": project,
+            "System.ChangedDate": f"2026-01-0{number}T00:00:00Z",
+        }
+        base.update(fields)
+        return {"id": number, "fields": base}
+
+    def _run(self, scope, state="open", projects=None, ids=(1, 2), rows=None, top=500):
+        rows = rows if rows is not None else [self._row(1, "Widgets"), self._row(2, "Data")]
+        az = _Az(
+            wiql={"workItems": [{"id": i} for i in ids]},
+            workitemsbatch={"value": rows},
+        )
+        with mock.patch.object(azure_client, "_az_invoke", az):
+            out = azure_client.list_org_work_items(
+                "contoso", scope=scope, state=state, projects=projects, host=HOST, top=top
+            )
+        return out, az
+
+    def test_assigned_scope_queries_the_organization_for_me(self):
+        out, az = self._run("assigned")
+        wiql = az.for_resource("wiql")[0]
+        self.assertIsNone(wiql.get("route"))
+        query = wiql["body"]["query"]
+        self.assertIn("[System.AssignedTo] = @Me", query)
+        self.assertIn("[System.State] NOT IN (", query)
+        batch = az.for_resource("workitemsbatch")[0]
+        self.assertIsNone(batch.get("route"))
+        self.assertIn("System.TeamProject", batch["body"]["fields"])
+        self.assertEqual(
+            [(i["number"], i["project"], i["type"]) for i in out["items"]],
+            [(1, "Widgets", "Bug"), (2, "Data", "Bug")],
+        )
+        self.assertIn("/contoso/Widgets/_workitems/edit/1", out["items"][0]["url"])
+        self.assertFalse(out["truncated"])
+
+    def test_created_scope_and_closed_state(self):
+        _, az = self._run("created", state="closed")
+        query = az.for_resource("wiql")[0]["body"]["query"]
+        self.assertIn("[System.CreatedBy] = @Me", query)
+        self.assertIn("[System.State] IN (", query)
+
+    def test_projects_scope_lists_escaped_connected_projects(self):
+        _, az = self._run("projects", projects=["Data", "Data Platform", "bad/name"])
+        query = az.for_resource("wiql")[0]["body"]["query"]
+        # A name that is not a valid project segment never reaches the query.
+        self.assertIn("[System.TeamProject] IN ('Data', 'Data Platform')", query)
+
+    def test_projects_scope_without_projects_is_refused(self):
+        with self.assertRaises(ProviderCliError):
+            self._run("projects", projects=[])
+
+    def test_an_unknown_scope_is_refused(self):
+        with self.assertRaises(ProviderCliError):
+            self._run("everything")
+
+    def test_more_rows_than_top_reports_truncation(self):
+        out, az = self._run("assigned", ids=(1, 2, 3), top=2)
+        self.assertTrue(out["truncated"])
+        self.assertEqual(az.for_resource("wiql")[0]["query"]["$top"], 3)
+        self.assertEqual(az.for_resource("workitemsbatch")[0]["body"]["ids"], [1, 2])
+
+
+class TestAzureWorkItemsRoute(unittest.IsolatedAsyncioTestCase):
+    async def test_items_carry_org_and_connected_repo_and_failures_are_per_org(self):
+        import json
+        from typing import cast
+
+        from aiohttp import web
+
+        from backend.http_routes import azure_work_items as route
+
+        repos = [
+            {"owner": "contoso/Widgets", "repo": "api", "provider": "azure", "host": HOST},
+            {"owner": "fabrikam/Ops", "repo": "infra", "provider": "azure", "host": HOST},
+            {"owner": "o", "repo": "r"},
+        ]
+
+        def fake(org, **kw):
+            if org == "fabrikam":
+                raise ProviderCliError("az: boom /secret/path")
+            self.assertEqual(kw["projects"], ["Widgets"])
+            return {
+                "items": [
+                    {"number": 7, "project": "Widgets", "updated_at": "2026-01-02"},
+                    {"number": 8, "project": "Elsewhere", "updated_at": "2026-01-03"},
+                ],
+                "truncated": False,
+            }
+
+        request = mock.Mock()
+        request.query = {"scope": "projects", "state": "open"}
+        with (
+            mock.patch.object(route.store, "list_connected_repos", return_value=repos),
+            mock.patch.object(route.azure_client, "list_org_work_items", side_effect=fake),
+        ):
+            resp = await route._handle_azure_work_items(cast(web.Request, request))
+        body = json.loads(cast(bytes, resp.body))
+        self.assertEqual([o["org"] for o in body["orgs"]], ["contoso", "fabrikam"])
+        self.assertEqual(body["orgs"][1]["error"], "provider_error")
+        self.assertEqual([(i["number"], i["repo"]) for i in body["items"]], [(8, None), (7, "api")])
+        self.assertNotIn("secret", resp.text or "")
+
+    async def test_an_unknown_scope_is_a_400(self):
+        from typing import cast
+
+        from aiohttp import web
+
+        from backend.http_routes import azure_work_items as route
+
+        request = mock.Mock()
+        request.query = {"scope": "everything"}
+        resp = await route._handle_azure_work_items(cast(web.Request, request))
+        self.assertEqual(resp.status, 400)
