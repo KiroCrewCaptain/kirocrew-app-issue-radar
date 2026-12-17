@@ -37,6 +37,8 @@ from .azure_client_cli import (
     _values,
 )
 from .azure_client_work_items import (
+    _FALLBACK_CLOSED_STATES,
+    _WORK_ITEM_FIELDS,
     _current_identity,
     _hydrate_work_items,
     _open_work_items_wiql,
@@ -634,3 +636,94 @@ def probe_open_list(
             changed = _obj(rows[0].get("fields")).get("System.ChangedDate")
             top_updated = str(changed) if changed else None
     return {"total_count": len(ids), "top_updated_at": top_updated}
+
+
+# ── organization-wide work items (the Work items dashboard) ──────────────────
+#
+# Every other list here is scoped to ONE connected repository, and on Azure that
+# means one project's work items. This read answers across the organization:
+# the items assigned to or created by the signed-in user in any project, or every
+# open item in the projects the user has connected. One WIQL query at
+# organization scope, then one batched hydrate at organization scope, so the cost
+# is two requests per page regardless of how many projects the items span.
+
+#: Scopes the organization read accepts. A closed set: each maps to a fixed
+#: WIQL clause below, never to caller text.
+ORG_WORK_ITEM_SCOPES = ("assigned", "created", "projects")
+
+#: Rows read per organization. More are reported as ``truncated``.
+ORG_WORK_ITEMS_TOP = 500
+
+_ORG_WORK_ITEM_FIELDS = (*_WORK_ITEM_FIELDS, "System.TeamProject")
+
+
+def _org_work_items_wiql(scope: str, state: str, projects: list[str]) -> str:
+    """WIQL for one organization-wide listing. ``scope`` and ``state`` are from closed
+    sets; project names are WIQL-escaped literals."""
+    clauses: list[str] = []
+    if scope == "assigned":
+        clauses.append("[System.AssignedTo] = @Me")
+    elif scope == "created":
+        clauses.append("[System.CreatedBy] = @Me")
+    elif scope == "projects":
+        if not projects:
+            raise ProviderCliError("no connected project to list work items from")
+        listed = ", ".join(_wiql_literal(name) for name in sorted(set(projects)))
+        clauses.append(f"[System.TeamProject] IN ({listed})")
+    else:
+        raise ProviderCliError(f"unsupported work item scope: {scope!r}")
+    # The organization spans several process templates, so the closing states are
+    # the union every stock template uses rather than one project's definitions.
+    closed = ", ".join(_wiql_literal(name) for name in sorted(_FALLBACK_CLOSED_STATES))
+    if state == "open":
+        clauses.append(f"[System.State] NOT IN ({closed})")
+    elif state == "closed":
+        clauses.append(f"[System.State] IN ({closed})")
+    elif state != "all":
+        raise ProviderCliError(f"unsupported work item state: {state!r}")
+    return (
+        "SELECT [System.Id] FROM WorkItems WHERE "
+        + " AND ".join(clauses)
+        + " ORDER BY [System.ChangedDate] DESC"
+    )
+
+
+def list_org_work_items(
+    org: str,
+    *,
+    scope: str = "assigned",
+    state: str = "open",
+    projects: list[str] | None = None,
+    host: str = "",
+    timeout: float = AZ_PAGINATE_TIMEOUT_SEC,
+    top: int = ORG_WORK_ITEMS_TOP,
+) -> dict:
+    """Work items across one organization, newest change first.
+
+    Returns ``{"items": [...], "truncated": bool}``. Each item is the shared list
+    row (:func:`_norm_issue`) plus ``project`` and ``type``. ``projects`` is
+    required for ``scope="projects"`` and ignored otherwise.
+    """
+    if _bad_segment(org):
+        raise ProviderCliError(f"invalid organization name: {org!r}")
+    wanted = [p for p in (projects or []) if not _bad_segment(p)]
+    query = _org_work_items_wiql(scope, state, wanted)
+    ids = _wiql_ids(org, "", query, host=host, timeout=timeout, top=top + 1)
+    truncated = len(ids) > top
+    ids = ids[:top]
+    rows = _hydrate_work_items(
+        org, "", ids, host=host, timeout=timeout, fields=_ORG_WORK_ITEM_FIELDS
+    )
+    items: list[dict] = []
+    for row in rows:
+        fields = _obj(row.get("fields"))
+        project = str(fields.get("System.TeamProject") or "")
+        if not project or _bad_segment(project):
+            continue
+        item = _norm_issue(
+            row, org=org, project=project, closed_states=_FALLBACK_CLOSED_STATES
+        )
+        item["project"] = project
+        item["type"] = str(fields.get("System.WorkItemType") or "")
+        items.append(item)
+    return {"items": items, "truncated": truncated}
