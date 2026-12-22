@@ -34,7 +34,7 @@ from .azure_client_pulls import (
 )
 from .azure_client_work_items import _current_identity
 from .azure_client_writes import add_pr_comment
-from .errors import ProviderCliError
+from .errors import ProviderCliError, ProviderSetupError
 
 # ── pull-request actions (parity with github_client's PR action surface) ──────
 #
@@ -401,7 +401,13 @@ _BUILD_CONCLUSIONS = {
 
 
 def list_pr_workflow_runs(
-    owner: str, repo: str, sha: str, *, host: str = "", timeout: float = AZ_TIMEOUT_SEC
+    owner: str,
+    repo: str,
+    sha: str,
+    *,
+    host: str = "",
+    timeout: float = AZ_TIMEOUT_SEC,
+    merge_sha: str = "",
 ) -> list[dict]:
     """The pipeline builds for a PR's head commit -- Azure's analogue of a
     workflow run (see github_client for why checks and runs are separate surfaces).
@@ -413,10 +419,14 @@ def list_pr_workflow_runs(
     """
     if not _SHA_RE.match(sha or ""):
         raise ProviderCliError(f"invalid commit sha: {sha!r}")
+    if merge_sha and not _SHA_RE.match(merge_sha):
+        raise ProviderCliError(f"invalid commit sha: {merge_sha!r}")
     org, project = _split_owner(owner)
     name = _check_repo(repo)
     out: list[dict] = []
-    for build in _builds_for_sha(org, project, name, sha, host=host, timeout=timeout):
+    for build in _builds_for_sha(
+        org, project, name, sha, host=host, timeout=timeout, merge_sha=merge_sha
+    ):
         build_id = build.get("id")
         if not isinstance(build_id, int):
             continue
@@ -721,42 +731,64 @@ def search_viewer_open_pull_heads(
     """The signed-in user's active PRs across ``repos``, with each head commit.
 
     Same contract as ``github_client.search_viewer_open_pull_heads``:
-    ``{"pulls": [{owner, repo, number, title, url, head_sha}], "truncated": [...]}``.
-    One ``git/pullRequests`` read per repository, filtered server-side by
-    ``searchCriteria.creatorId`` (the session's identity GUID, resolved once per
-    organization). A repository that returns :data:`CI_OWN_PULLS_TOP` rows is
-    listed in ``truncated`` with none of its PRs, so a partial list is never
-    mistaken for the whole one. Raises :class:`ProviderCliError` when the identity
-    or a read fails.
+    ``{"pulls": [{owner, repo, number, title, url, head_sha, merge_sha}],
+    "truncated": [...], "failed": [...]}``. One ``git/pullRequests`` read per
+    repository, filtered server-side by ``searchCriteria.creatorId`` (the session's
+    identity GUID, resolved once per organization).
+
+    ``merge_sha`` is the PR's current merge commit (``lastMergeCommit``) or ``""``.
+    Azure runs a PR's validation build against that commit, not against the head,
+    so the build lookup needs it.
+
+    A repository that returns :data:`CI_OWN_PULLS_TOP` rows is listed in
+    ``truncated`` with none of its PRs, so a partial list is never mistaken for the
+    whole one. A repository whose read fails, or whose organization's identity
+    cannot be resolved, is listed in ``failed`` with none of its PRs and the other
+    repositories are still read: the caller skips a failed repo for the cycle, since
+    reading it as "no open PRs" would clear its saved record. Only a setup failure
+    (``az`` missing, not signed in) raises, because then no repository is readable.
     """
     pulls: list[dict] = []
     truncated: list[tuple[str, str]] = []
-    creators: dict[str, str] = {}
+    failed: list[tuple[str, str]] = []
+    creators: dict[str, str | None] = {}
     for owner, repo in repos:
-        org, project = _split_owner(owner)
-        name = _check_repo(repo)
-        creator = creators.get(org)
-        if creator is None:
-            creator = str(_current_identity(org, host=host, timeout=timeout).get("id") or "")
-            if not _GUID_RE.match(creator):
-                raise ProviderCliError(f"could not resolve the signed-in identity on {org}")
-            creators[org] = creator
-        rows = _values(
-            _az_invoke(
-                org=org,
-                area="git",
-                resource="pullRequests",
-                host=host,
-                timeout=timeout,
-                route={"project": project, "repositoryId": name},
-                query={
-                    "searchCriteria.status": "active",
-                    "searchCriteria.creatorId": creator,
-                    "$top": CI_OWN_PULLS_TOP,
-                },
-                api_version=_API_GIT,
+        try:
+            org, project = _split_owner(owner)
+            name = _check_repo(repo)
+            if org not in creators:
+                try:
+                    creator = str(_current_identity(org, host=host, timeout=timeout).get("id") or "")
+                except ProviderSetupError:
+                    raise
+                except ProviderCliError:
+                    creator = ""
+                creators[org] = creator if _GUID_RE.match(creator) else None
+            creator = creators[org]
+            if creator is None:
+                failed.append((owner, repo))
+                continue
+            rows = _values(
+                _az_invoke(
+                    org=org,
+                    area="git",
+                    resource="pullRequests",
+                    host=host,
+                    timeout=timeout,
+                    route={"project": project, "repositoryId": name},
+                    query={
+                        "searchCriteria.status": "active",
+                        "searchCriteria.creatorId": creator,
+                        "$top": CI_OWN_PULLS_TOP,
+                    },
+                    api_version=_API_GIT,
+                )
             )
-        )
+        except ProviderSetupError:
+            raise
+        except ProviderCliError:
+            failed.append((owner, repo))
+            continue
         if len(rows) >= CI_OWN_PULLS_TOP:
             truncated.append((owner, repo))
             continue
@@ -769,6 +801,7 @@ def search_viewer_open_pull_heads(
             number, sha = row.get("number"), str(row.get("head_sha") or "")
             if not isinstance(number, int) or not _SHA_RE.match(sha):
                 continue
+            merge = str(_obj(raw.get("lastMergeCommit")).get("commitId") or "")
             pulls.append(
                 {
                     "owner": owner,
@@ -777,6 +810,7 @@ def search_viewer_open_pull_heads(
                     "title": str(row.get("title") or ""),
                     "url": str(row.get("url") or ""),
                     "head_sha": sha,
+                    "merge_sha": merge if _SHA_RE.match(merge) else "",
                 }
             )
-    return {"pulls": pulls, "truncated": truncated}
+    return {"pulls": pulls, "truncated": truncated, "failed": failed}

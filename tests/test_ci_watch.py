@@ -919,6 +919,208 @@ class TestAzureFailureAlerts(_Base):
         self.assertIn("contoso/Widgets/api#4", self.state.notes[0]["title"])
 
 
+_HEAD = "a" * 40
+_MERGE = "b" * 40  # the PR's current merge commit
+_OLD_MERGE = "c" * 40  # the merge commit of an earlier push to the same PR
+
+
+def _az_build(build_id: int, source_version: str, result: str, *, pr: bool = True) -> dict[str, Any]:
+    """An Azure build row as the build list returns it."""
+    row: dict[str, Any] = {
+        "id": build_id,
+        "status": "completed",
+        "result": result,
+        "definition": {"name": f"ci{build_id}"},
+        "sourceVersion": source_version,
+        "queueTime": "2026-01-01T00:00:00Z",
+    }
+    if pr:
+        row["reason"] = "pullRequest"
+        row["sourceBranch"] = "refs/pull/9/merge"
+        row["triggerInfo"] = {"pr.number": "9"}
+    else:
+        row["reason"] = "individualCI"
+        row["sourceBranch"] = "refs/heads/feat/x"
+    return row
+
+
+class TestAzureAlertsThroughTheRealLookup(_Base):
+    """The watch with only ``az`` mocked, so the real build lookup runs."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        azure_client._repo_id_cache.clear()
+        self.addCleanup(azure_client._repo_id_cache.clear)
+        azure_client._repo_id_cache[("contoso", "Widgets", "api")] = _AZ_GUID
+        self.az_calls: list[dict[str, Any]] = []
+        self.builds: list[dict[str, Any]] = []
+        self.pull_rows: dict[str, list[dict[str, Any]]] = {}
+        self.pull_errors: dict[str, Exception] = {}
+
+    def _pr_row(self, number: int, head: str, merge: str | None) -> dict[str, Any]:
+        row: dict[str, Any] = {
+            "pullRequestId": number,
+            "status": "active",
+            "title": f"PR {number}",
+            "createdBy": {"id": _AZ_GUID, "uniqueName": "ada@contoso.com"},
+            "sourceRefName": "refs/heads/feat/x",
+            "targetRefName": "refs/heads/main",
+            "lastMergeSourceCommit": {"commitId": head},
+        }
+        if merge:
+            row["lastMergeCommit"] = {"commitId": merge}
+        return row
+
+    def _invoke(self, **kwargs: Any) -> Any:
+        self.az_calls.append(kwargs)
+        if kwargs["resource"] == "pullRequests":
+            repo = kwargs["route"]["repositoryId"]
+            if repo in self.pull_errors:
+                raise self.pull_errors[repo]
+            return {"value": self.pull_rows.get(repo, [])}
+        if kwargs["resource"] == "builds":
+            return {"value": list(self.builds)}
+        raise AssertionError(kwargs["resource"])
+
+    async def _az_cycle(self, keys=None) -> None:
+        with (
+            mock.patch.object(azure_client, "_az_invoke", side_effect=self._invoke),
+            mock.patch.object(
+                azure_client, "_current_identity", return_value={"id": _AZ_GUID, "login": "ada"}
+            ),
+        ):
+            await ci_watch.poll_ci_failures(keys or [_AZ_KEY])
+
+    async def test_a_failed_pr_validation_build_notifies(self) -> None:
+        # Azure runs a PR's validation build against the PR's MERGE commit, so the
+        # build's sourceVersion is never the head commit the watch asks about.
+        self.pull_rows["api"] = [self._pr_row(9, _HEAD, _MERGE)]
+        self.builds = [_az_build(31, _MERGE, "failed")]
+        await self._az_cycle()
+        self.assertEqual(len(self.state.notes), 1)
+        self.assertIn("contoso/Widgets/api#9", self.state.notes[0]["title"])
+        self.assertIn("ci31", self.state.notes[0]["body"])
+
+    async def test_a_build_of_an_older_push_does_not_count_for_the_current_head(self) -> None:
+        self.pull_rows["api"] = [self._pr_row(9, _HEAD, _MERGE)]
+        self.builds = [_az_build(32, _OLD_MERGE, "failed"), _az_build(33, _MERGE, "succeeded")]
+        await self._az_cycle()
+        self.assertEqual(self.state.notes, [])
+
+    async def test_a_build_of_the_source_branch_head_still_notifies(self) -> None:
+        self.pull_rows["api"] = [self._pr_row(9, _HEAD, None)]  # no merge commit yet
+        self.builds = [_az_build(34, _HEAD, "failed", pr=False)]
+        await self._az_cycle()
+        self.assertEqual(len(self.state.notes), 1)
+
+    async def test_one_failing_repository_does_not_stop_the_others(self) -> None:
+        azure_client._repo_id_cache[("contoso", "Widgets", "web")] = _AZ_GUID
+        web_key = provider.key_from_parts("contoso/Widgets", "web", "azure", "dev.azure.com")
+        self.pull_rows["web"] = [self._pr_row(9, _HEAD, _MERGE)]
+        self.pull_errors["api"] = azure_client.ProviderCliError("api unreadable")
+        self.builds = [_az_build(35, _MERGE, "failed")]
+        await self._az_cycle([_AZ_KEY, web_key])
+        self.assertEqual(len(self.state.notes), 1)
+        self.assertIn("contoso/Widgets/web#9", self.state.notes[0]["title"])
+
+    async def test_a_failed_repository_keeps_its_record_and_its_settled_state(self) -> None:
+        # Reading it as "no open PRs" would clear its saved record, and the old
+        # failures would be announced again once it came back.
+        tag = ci_watch._head_tag(_AZ_KEY, _HEAD)
+        ci_watch._settled[tag] = 123.0
+        ci_watch._head_failed[tag] = {"31"}
+        self.record = {"seeded": True, "notified": {"31": 1}}
+        self.pull_errors["api"] = azure_client.ProviderCliError("api unreadable")
+        await self._az_cycle()
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.record["notified"], {"31": 1})
+        self.assertEqual(ci_watch._settled.get(tag), 123.0)
+        self.assertEqual(ci_watch._head_failed.get(tag), {"31"})
+        self.assertEqual(self.state.notes, [])
+
+    async def test_an_unresolvable_identity_fails_the_organization_not_the_group(self) -> None:
+        other = provider.key_from_parts("fabrikam/Ops", "infra", "azure", "dev.azure.com")
+        azure_client._repo_id_cache[("fabrikam", "Ops", "infra")] = _AZ_GUID
+        self.pull_rows["api"] = [self._pr_row(9, _HEAD, _MERGE)]
+        self.builds = [_az_build(36, _MERGE, "failed")]
+
+        def identity(org: str, **_kw: Any) -> dict[str, Any]:
+            if org == "fabrikam":
+                raise azure_client.ProviderCliError("identity unreadable")
+            return {"id": _AZ_GUID, "login": "ada"}
+
+        with (
+            mock.patch.object(azure_client, "_az_invoke", side_effect=self._invoke),
+            mock.patch.object(azure_client, "_current_identity", side_effect=identity),
+        ):
+            await ci_watch.poll_ci_failures([other, _AZ_KEY])
+        self.assertEqual(len(self.state.notes), 1)
+        self.assertIn("contoso/Widgets/api#9", self.state.notes[0]["title"])
+
+
+class TestBothProvidersKeepTheirSettledState(_Base):
+    """With GitHub and Azure both on, one provider's cleanup must not clear the other's."""
+
+    async def test_finished_heads_are_not_re_read_on_the_next_cycle(self) -> None:
+        gh_sha, az_sha = "d" * 40, "e" * 40
+        self.nodes = [_pr_node(7, "me", gh_sha)]
+        self.runs = {gh_sha: [_run(11, "success")]}
+        az_pull = {
+            "owner": "contoso/Widgets",
+            "repo": "api",
+            "number": 9,
+            "title": "PR 9",
+            "url": "u",
+            "head_sha": az_sha,
+            "merge_sha": "",
+        }
+        az_search = mock.Mock(return_value={"pulls": [az_pull], "truncated": [], "failed": []})
+        az_runs = mock.Mock(return_value=[_run(21, "success")])
+        with (
+            mock.patch.object(github_client, "_gh_run", side_effect=self._gh_run),
+            mock.patch.object(github_client, "_run_gh_api", side_effect=self._run_gh_api),
+            mock.patch.object(azure_client, "search_viewer_open_pull_heads", az_search),
+            mock.patch.object(azure_client, "list_pr_workflow_runs", az_runs),
+        ):
+            await ci_watch.poll_ci_failures([_KEY, _AZ_KEY])
+            await ci_watch.poll_ci_failures([_KEY, _AZ_KEY])
+        # Each head's runs were read once: the second cycle was inside the settled
+        # window for both providers' heads.
+        self.assertEqual(self.runs_reads, [gh_sha])
+        self.assertEqual(az_runs.call_count, 1)
+        self.assertIn(ci_watch._head_tag(_KEY, gh_sha), ci_watch._settled)
+        self.assertIn(ci_watch._head_tag(_AZ_KEY, az_sha), ci_watch._settled)
+
+    async def test_a_head_that_is_gone_is_still_cleaned_up(self) -> None:
+        stale = ci_watch._head_tag(_AZ_KEY, "f" * 40)
+        ci_watch._settled[stale] = 1.0
+        ci_watch._head_failed[stale] = set()
+        az_search = mock.Mock(return_value={"pulls": [], "truncated": [], "failed": []})
+        with (
+            mock.patch.object(github_client, "_gh_run", side_effect=self._gh_run),
+            mock.patch.object(github_client, "_run_gh_api", side_effect=self._run_gh_api),
+            mock.patch.object(azure_client, "search_viewer_open_pull_heads", az_search),
+        ):
+            await ci_watch.poll_ci_failures([_KEY, _AZ_KEY])
+        self.assertNotIn(stale, ci_watch._settled)
+        self.assertNotIn(stale, ci_watch._head_failed)
+
+    async def test_a_group_whose_search_failed_keeps_its_entries(self) -> None:
+        kept = ci_watch._head_tag(_AZ_KEY, "f" * 40)
+        ci_watch._settled[kept] = 1.0
+        ci_watch._head_failed[kept] = set()
+        with (
+            mock.patch.object(github_client, "_gh_run", side_effect=self._gh_run),
+            mock.patch.object(github_client, "_run_gh_api", side_effect=self._run_gh_api),
+            mock.patch.object(
+                azure_client, "search_viewer_open_pull_heads", side_effect=RuntimeError("az down")
+            ),
+        ):
+            await ci_watch.poll_ci_failures([_KEY, _AZ_KEY])
+        self.assertIn(kept, ci_watch._settled)
+        self.assertIn(kept, ci_watch._head_failed)
+
+
 class TestAzureCiReads(unittest.TestCase):
     """The Azure client returns the GitHub-shaped rows the route and watch read."""
 
@@ -997,6 +1199,8 @@ class TestAzureCiReads(unittest.TestCase):
         self.assertEqual([p["number"] for p in found["pulls"]], [1])
         self.assertEqual(found["pulls"][0]["owner"], "contoso/Widgets")
         self.assertEqual(found["truncated"], [])
+        self.assertEqual(found["failed"], [])
+        self.assertEqual(found["pulls"][0]["merge_sha"], "")
 
     def test_a_full_page_of_own_pulls_is_reported_truncated(self) -> None:
         prs = {"value": [self._pr(n, _AZ_GUID, "a" * 40)
