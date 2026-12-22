@@ -12,13 +12,17 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import type { AzureWorkItem, AzureWorkItemsResponse } from '../../../src/api'
 
 const azureWorkItems = vi.fn<(scope: string, state: string) => Promise<AzureWorkItemsResponse>>()
+const issues = vi.fn<(ref: unknown, opts: { state: string }) => Promise<{ issues: Array<{ number: number }> }>>()
 const switchRepo = vi.fn()
 const setStateFilter = vi.fn()
 const setSelectedIssue = vi.fn()
 const openIssues = vi.fn()
 
 vi.mock('../../../src/api', () => ({
-  issueRadarApi: { azureWorkItems: (scope: string, state: string) => azureWorkItems(scope, state) },
+  issueRadarApi: {
+    azureWorkItems: (scope: string, state: string) => azureWorkItems(scope, state),
+    issues: (ref: unknown, opts: { state: string }) => issues(ref, opts),
+  },
 }))
 vi.mock('../../../src/context', () => ({
   useIssueRadar: () => ({ switchRepo, setSelectedIssue, setStateFilter, openIssues }),
@@ -72,6 +76,8 @@ const RESPONSE: AzureWorkItemsResponse = {
 describe('WorkItemsView', () => {
   beforeEach(() => {
     azureWorkItems.mockReset()
+    issues.mockReset()
+    issues.mockResolvedValue({ issues: [{ number: 1 }] })
     switchRepo.mockReset()
     setStateFilter.mockReset()
     setSelectedIssue.mockReset()
@@ -111,12 +117,16 @@ describe('WorkItemsView', () => {
     azureWorkItems.mockResolvedValue(RESPONSE)
     renderView()
     fireEvent.click((await screen.findByText('Fix login')).closest('button')!)
+    await waitFor(() => expect(openIssues).toHaveBeenCalled())
+    expect(issues).toHaveBeenCalledWith(
+      { owner: 'contoso/Widgets', repo: 'api', provider: 'azure', host: 'dev.azure.com' },
+      { state: 'open' },
+    )
     expect(switchRepo).toHaveBeenCalledWith({
       owner: 'contoso/Widgets', repo: 'api', provider: 'azure', host: 'dev.azure.com',
     })
     expect(setStateFilter).toHaveBeenCalledWith('open')
     expect(setSelectedIssue).toHaveBeenCalledWith(1)
-    expect(openIssues).toHaveBeenCalled()
   })
 
   it('sets the list to Closed before selecting a closed item, so the detail pane is not empty', async () => {
@@ -125,8 +135,11 @@ describe('WorkItemsView', () => {
       state: 'closed',
       items: [item({ number: 9, title: 'Old bug', state: 'closed', work_item_state: 'Closed' })],
     })
+    issues.mockResolvedValue({ issues: [{ number: 9 }] })
     renderView()
     fireEvent.click((await screen.findByText('Old bug')).closest('button')!)
+    await waitFor(() => expect(openIssues).toHaveBeenCalled())
+    expect(issues).toHaveBeenCalledWith(expect.anything(), { state: 'closed' })
     expect(setStateFilter).toHaveBeenCalledWith('closed')
     // The filter has to be set before the selection, or the first fetch for the
     // new repo runs against the old filter.
@@ -146,11 +159,42 @@ describe('WorkItemsView', () => {
     expect(document.body.textContent).not.toContain('apps.issueRadar')
   })
 
+  it('opens an older closed item in Azure DevOps, because the closed list does not hold it', async () => {
+    // The Closed list holds only the project's most recent closed items. Selecting a
+    // number it lacks would leave the detail pane empty.
+    azureWorkItems.mockResolvedValue({
+      ...RESPONSE,
+      state: 'closed',
+      items: [item({ number: 5, title: 'Ancient bug', state: 'closed', work_item_state: 'Closed' })],
+    })
+    issues.mockResolvedValue({ issues: [{ number: 700 }, { number: 701 }] })
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    renderView()
+    fireEvent.click((await screen.findByText('Ancient bug')).closest('button')!)
+    await waitFor(() => expect(open).toHaveBeenCalled())
+    expect(switchRepo).not.toHaveBeenCalled()
+    expect(setSelectedIssue).not.toHaveBeenCalled()
+    open.mockRestore()
+  })
+
+  it('opens Azure DevOps when the repo list cannot be read', async () => {
+    azureWorkItems.mockResolvedValue(RESPONSE)
+    issues.mockRejectedValue(new Error('boom'))
+    const open = vi.spyOn(window, 'open').mockReturnValue(null)
+    renderView()
+    fireEvent.click((await screen.findByText('Fix login')).closest('button')!)
+    await waitFor(() => expect(open).toHaveBeenCalled())
+    expect(switchRepo).not.toHaveBeenCalled()
+    open.mockRestore()
+  })
+
   it('opens an item from an unconnected project in Azure DevOps', async () => {
     azureWorkItems.mockResolvedValue(RESPONSE)
     const open = vi.spyOn(window, 'open').mockReturnValue(null)
     renderView()
     fireEvent.click((await screen.findByText('Add export')).closest('button')!)
+    await waitFor(() => expect(open).toHaveBeenCalled())
+    expect(issues).not.toHaveBeenCalled()
     expect(switchRepo).not.toHaveBeenCalled()
     expect(open).toHaveBeenCalledWith(
       'https://dev.azure.com/contoso/Data/_workitems/edit/2', '_blank', 'noopener,noreferrer',

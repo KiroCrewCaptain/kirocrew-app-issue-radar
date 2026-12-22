@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { ExternalLink, RefreshCw } from 'lucide-react'
 import ErrorNotice from '../host/ErrorNotice'
 import { RadioChipGroup, radioChip } from '../host/RadioChipGroup'
@@ -9,6 +9,7 @@ import { i18nT } from '../host/i18n'
 import { issueRadarApi, type AzureWorkItem, type AzureWorkItemScope, type AzureWorkItemState } from '../api'
 import { useIssueRadar } from '../context'
 import { relativeTimeOrDate } from '../lib/format'
+import { repoScopeKey } from '../lib/links'
 
 const K = 'apps.issueRadar.views.workItemsView'
 
@@ -50,6 +51,8 @@ function compare(a: AzureWorkItem, b: AzureWorkItem, sort: SortKey): number {
  * Issue Radar; any other row opens in Azure DevOps. */
 export default function WorkItemsView() {
   const { switchRepo, setSelectedIssue, setStateFilter, openIssues } = useIssueRadar()
+  const queryClient = useQueryClient()
+  const [opening, setOpening] = useState<number | null>(null)
   const [scope, setScope] = useState<AzureWorkItemScope>('assigned')
   const [state, setState] = useState<AzureWorkItemState>('open')
   const [project, setProject] = useState('')
@@ -81,20 +84,47 @@ export default function WorkItemsView() {
   const failed = (query.data?.orgs ?? []).filter((o) => o.error)
   const truncated = (query.data?.orgs ?? []).some((o) => o.truncated)
 
-  const open = (item: AzureWorkItem) => {
-    if (item.repo) {
-      switchRepo({ owner: `${item.org}/${item.project}`, repo: item.repo, provider: 'azure', host: 'dev.azure.com' })
-      // The issue list is fetched for its state filter, and switching repos keeps
-      // that filter. A closed item is not in the Open list, so it would select
-      // nothing and leave an empty detail pane. The row's own state is always
-      // 'open' or 'closed', which is exactly the list's two filters.
-      setStateFilter(item.state)
-      setSelectedIssue(item.number)
-      openIssues()
-      return
-    }
+  const openInAzure = (item: AzureWorkItem) => {
     const url = safeHttpUrl(item.url)
     if (url) window.open(url, '_blank', 'noopener,noreferrer')
+  }
+
+  /** Open a row inside Issue Radar only when the repo's own list holds it, because
+   * the detail pane resolves the selected number from that list and shows nothing
+   * for a number it lacks. The Open list holds every open item of the project, but
+   * the Closed list holds only the project's most recent closed items, so an older
+   * closed item is not in it. The list is read under the key the page itself uses,
+   * so a hit also leaves the list warm for the switch; anything else (no connected
+   * repo, a failed read, an item the list lacks) opens Azure DevOps instead. */
+  const open = async (item: AzureWorkItem) => {
+    if (!item.repo) return openInAzure(item)
+    const ref = {
+      owner: `${item.org}/${item.project}`,
+      repo: item.repo,
+      provider: 'azure' as const,
+      host: 'dev.azure.com',
+    }
+    setOpening(item.number)
+    let listed = false
+    try {
+      const list = await queryClient.fetchQuery({
+        queryKey: ['issue-radar', 'issues', repoScopeKey(ref), item.state],
+        queryFn: () => issueRadarApi.issues(ref, { state: item.state }),
+        staleTime: 60_000,
+      })
+      listed = list.issues.some((i) => i.number === item.number)
+    } catch {
+      listed = false
+    } finally {
+      setOpening(null)
+    }
+    if (!listed) return openInAzure(item)
+    switchRepo(ref)
+    // The list is fetched for its state filter, and switching repos keeps that
+    // filter, so it is set from the row before the item is selected.
+    setStateFilter(item.state)
+    setSelectedIssue(item.number)
+    openIssues()
   }
 
   return (
@@ -197,7 +227,12 @@ export default function WorkItemsView() {
           ) : (
             <ul className="divide-y divide-border rounded-xl border border-border bg-bg">
               {shown.map((item) => (
-                <WorkItemRow key={`${item.org}/${item.number}`} item={item} onOpen={() => open(item)} />
+                <WorkItemRow
+                  key={`${item.org}/${item.number}`}
+                  item={item}
+                  busy={opening === item.number}
+                  onOpen={() => void open(item)}
+                />
               ))}
             </ul>
           )}
@@ -208,7 +243,7 @@ export default function WorkItemsView() {
   )
 }
 
-function WorkItemRow({ item, onOpen }: { item: AzureWorkItem; onOpen: () => void }) {
+function WorkItemRow({ item, onOpen, busy }: { item: AzureWorkItem; onOpen: () => void; busy: boolean }) {
   const when = item.updated_at
   const external = safeHttpUrl(item.url)
   return (
@@ -216,6 +251,7 @@ function WorkItemRow({ item, onOpen }: { item: AzureWorkItem; onOpen: () => void
       <button
         type="button"
         onClick={onOpen}
+        aria-busy={busy || undefined}
         title={item.repo ? i18nT(`${K}.open_here`) : i18nT(`${K}.open_in_azure`)}
         className="flex min-w-0 flex-1 items-center gap-3 text-left hover:underline"
         data-testid="work-item-row"
