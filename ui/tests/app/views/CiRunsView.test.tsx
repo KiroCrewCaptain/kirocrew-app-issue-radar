@@ -115,7 +115,7 @@ describe('CiRunsView', () => {
     let finish: (value: CiRunsResponse) => void = () => {}
     ciRuns.mockResolvedValueOnce({ truncated: false, repos: [] })
     renderView()
-    await screen.findByText('No GitHub repository is connected.')
+    await screen.findByText('No GitHub or Azure DevOps repository is connected.')
     ciRuns.mockImplementation(() => new Promise((resolve) => { finish = resolve }))
     const button = screen.getByRole('button', { name: /Refresh/ })
     button.focus()
