@@ -1280,8 +1280,8 @@
         "workItemsView": {
           "all_projects": "All projects",
           "all_types": "All types",
-          "count": "{{shown}} of {{total}} work items",
           "couldn_t_load": "Couldn't load work items",
+          "count": "{{shown}} of {{total}} work items",
           "intro": "Azure DevOps work items across every organization you have connected a repository from, not just the selected repository's project.",
           "loading": "Loading work items…",
           "no_azure_repo": "No Azure DevOps repository is connected.",
@@ -1305,6 +1305,7 @@
           "state_label": "State",
           "state_open": "Open",
           "truncated": "Showing the 500 most recently changed. Narrow the filters or open Azure DevOps for the rest.",
+          "type_label": "Work item type",
           "unassigned": "Unassigned"
         }
       },

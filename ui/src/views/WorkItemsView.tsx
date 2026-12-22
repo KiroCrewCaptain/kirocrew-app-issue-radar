@@ -49,7 +49,7 @@ function compare(a: AzureWorkItem, b: AzureWorkItem, sort: SortKey): number {
  * window focus. A row whose project has a connected repository opens inside
  * Issue Radar; any other row opens in Azure DevOps. */
 export default function WorkItemsView() {
-  const { switchRepo, setSelectedIssue, openIssues } = useIssueRadar()
+  const { switchRepo, setSelectedIssue, setStateFilter, openIssues } = useIssueRadar()
   const [scope, setScope] = useState<AzureWorkItemScope>('assigned')
   const [state, setState] = useState<AzureWorkItemState>('open')
   const [project, setProject] = useState('')
@@ -84,6 +84,11 @@ export default function WorkItemsView() {
   const open = (item: AzureWorkItem) => {
     if (item.repo) {
       switchRepo({ owner: `${item.org}/${item.project}`, repo: item.repo, provider: 'azure', host: 'dev.azure.com' })
+      // The issue list is fetched for its state filter, and switching repos keeps
+      // that filter. A closed item is not in the Open list, so it would select
+      // nothing and leave an empty detail pane. The row's own state is always
+      // 'open' or 'closed', which is exactly the list's two filters.
+      setStateFilter(item.state)
       setSelectedIssue(item.number)
       openIssues()
       return

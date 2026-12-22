@@ -13,6 +13,7 @@ import type { AzureWorkItem, AzureWorkItemsResponse } from '../../../src/api'
 
 const azureWorkItems = vi.fn<(scope: string, state: string) => Promise<AzureWorkItemsResponse>>()
 const switchRepo = vi.fn()
+const setStateFilter = vi.fn()
 const setSelectedIssue = vi.fn()
 const openIssues = vi.fn()
 
@@ -20,7 +21,7 @@ vi.mock('../../../src/api', () => ({
   issueRadarApi: { azureWorkItems: (scope: string, state: string) => azureWorkItems(scope, state) },
 }))
 vi.mock('../../../src/context', () => ({
-  useIssueRadar: () => ({ switchRepo, setSelectedIssue, openIssues }),
+  useIssueRadar: () => ({ switchRepo, setSelectedIssue, setStateFilter, openIssues }),
 }))
 
 import WorkItemsView from '../../../src/views/WorkItemsView'
@@ -72,6 +73,7 @@ describe('WorkItemsView', () => {
   beforeEach(() => {
     azureWorkItems.mockReset()
     switchRepo.mockReset()
+    setStateFilter.mockReset()
     setSelectedIssue.mockReset()
     openIssues.mockReset()
   })
@@ -112,8 +114,36 @@ describe('WorkItemsView', () => {
     expect(switchRepo).toHaveBeenCalledWith({
       owner: 'contoso/Widgets', repo: 'api', provider: 'azure', host: 'dev.azure.com',
     })
+    expect(setStateFilter).toHaveBeenCalledWith('open')
     expect(setSelectedIssue).toHaveBeenCalledWith(1)
     expect(openIssues).toHaveBeenCalled()
+  })
+
+  it('sets the list to Closed before selecting a closed item, so the detail pane is not empty', async () => {
+    azureWorkItems.mockResolvedValue({
+      ...RESPONSE,
+      state: 'closed',
+      items: [item({ number: 9, title: 'Old bug', state: 'closed', work_item_state: 'Closed' })],
+    })
+    renderView()
+    fireEvent.click((await screen.findByText('Old bug')).closest('button')!)
+    expect(setStateFilter).toHaveBeenCalledWith('closed')
+    // The filter has to be set before the selection, or the first fetch for the
+    // new repo runs against the old filter.
+    expect(setStateFilter.mock.invocationCallOrder[0]).toBeLessThan(
+      setSelectedIssue.mock.invocationCallOrder[0],
+    )
+  })
+
+  it('labels every control it renders with a real translation', async () => {
+    azureWorkItems.mockResolvedValue(RESPONSE)
+    renderView()
+    await screen.findByText('Fix login')
+    expect(screen.getByLabelText('Work item type')).toBeTruthy()
+    expect(screen.getByLabelText('Project')).toBeTruthy()
+    expect(screen.getByLabelText('State')).toBeTruthy()
+    expect(screen.getByLabelText('Sort')).toBeTruthy()
+    expect(document.body.textContent).not.toContain('apps.issueRadar')
   })
 
   it('opens an item from an unconnected project in Azure DevOps', async () => {
