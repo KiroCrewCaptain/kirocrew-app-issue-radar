@@ -2593,6 +2593,18 @@ function descriptorOf(ref) {
 function isGitlab(ref) {
 	return providerKeyOf(ref) === "gitlab";
 }
+/** The review verdicts the ref's provider records, for the bars that offer them.
+*
+* The backend's clients refuse the rest (their `PR_REVIEW_EVENTS`): GitLab has no
+* "request changes" review, Azure DevOps records neither verdict, and Shortcut has
+* no pull requests. */
+function reviewVerdicts(ref) {
+	const provider = providerKeyOf(ref);
+	return {
+		approve: provider === "github" || provider === "gitlab",
+		requestChanges: provider === "github"
+	};
+}
 /** The ref's host, defaulting to the provider's public host for legacy records. */
 function hostOf(ref) {
 	return ref.host || descriptorOf(ref).defaultHost;
@@ -40894,6 +40906,7 @@ function PrBulkBar() {
 	const { active, canWrite, checkedPulls, clearCheckedPulls, toggleAllPullsChecked, sortedPulls, togglePullChecked, prBulkMax } = useIssueRadar();
 	const terms = providerTerms(active);
 	const canArmAutoMerge$1 = !isGitlab(active);
+	const canApprove = reviewVerdicts(active).approve;
 	const bulk = useBulkPrAction(active, prBulkMax);
 	const seq = useSequentialMerge(active);
 	const [pending, setPending] = useState(null);
@@ -41050,7 +41063,7 @@ function PrBulkBar() {
 			count === 0 ? null : !pending ? /* @__PURE__ */ jsxs("div", {
 				className: "mt-2 flex items-center gap-1.5 flex-wrap",
 				children: [
-					/* @__PURE__ */ jsxs(Btn$1, {
+					canApprove && /* @__PURE__ */ jsxs(Btn$1, {
 						onClick: () => start("approve"),
 						disabled: !canBulkApprove,
 						busy: bulk.busy,
@@ -41842,6 +41855,7 @@ function PrActionsBar({ repoRef, pull, detail, canWrite }) {
 	const composerSha = useRef("");
 	const reviewSha = composer ? composerSha.current : liveSha;
 	const providerArms = !isGitlab(repoRef);
+	const verdicts = reviewVerdicts(repoRef);
 	const armable = providerArms && canArmAutoMerge({
 		state: detail?.state ?? pull.state,
 		draft: detail?.draft ?? pull.draft,
@@ -41957,12 +41971,12 @@ function PrActionsBar({ repoRef, pull, detail, canWrite }) {
 		}), /* @__PURE__ */ jsxs("div", {
 			className: "flex items-center gap-1.5 flex-wrap",
 			children: [
-				!closed && Boolean(reviewSha) && /* @__PURE__ */ jsxs(Fragment$1, { children: [/* @__PURE__ */ jsxs(Btn$1, {
+				!closed && Boolean(reviewSha) && /* @__PURE__ */ jsxs(Fragment$1, { children: [verdicts.approve && /* @__PURE__ */ jsxs(Btn$1, {
 					onClick: () => openComposer("approve"),
 					busy: Boolean(actions.busy),
 					title: i18nT("apps.issueRadar.components.prActionsBar.approve_hint", { subject: terms.changeRequestTitle }),
 					children: [/* @__PURE__ */ jsx(Check, { className: "lucide-inline" }), i18nT("apps.issueRadar.components.prActionsBar.approve")]
-				}), /* @__PURE__ */ jsxs(Btn$1, {
+				}), verdicts.requestChanges && /* @__PURE__ */ jsxs(Btn$1, {
 					onClick: () => openComposer(PR_ACTION.requestChanges),
 					busy: Boolean(actions.busy),
 					title: i18nT("apps.issueRadar.components.prActionsBar.request_changes_hint", { subject: terms.changeRequestTitle }),
