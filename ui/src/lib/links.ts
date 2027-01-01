@@ -243,6 +243,22 @@ export function isGitlab(ref?: Pick<RepoRef, 'provider'>): boolean {
   return providerKeyOf(ref) === 'gitlab'
 }
 
+/** The review verdicts the ref's provider records, for the bars that offer them.
+ *
+ * The backend's clients refuse the rest (their `PR_REVIEW_EVENTS`): GitLab has no
+ * "request changes" review, Azure DevOps records neither verdict, and Shortcut has
+ * no pull requests. */
+export function reviewVerdicts(ref?: Pick<RepoRef, 'provider'>): {
+  approve: boolean
+  requestChanges: boolean
+} {
+  const provider = providerKeyOf(ref)
+  return {
+    approve: provider === 'github' || provider === 'gitlab',
+    requestChanges: provider === 'github',
+  }
+}
+
 /** The ref's host, defaulting to the provider's public host for legacy records. */
 function hostOf(ref: RepoRef): string {
   return ref.host || descriptorOf(ref).defaultHost
